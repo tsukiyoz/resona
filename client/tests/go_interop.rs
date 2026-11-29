@@ -1281,7 +1281,7 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
             let view = handle.view.borrow_and_update().clone();
             if view.workspace.connected()
                 && view.workspace.session.chat_state == "ready"
-                && view.voice["active"] == true
+                && view.voice.active
             {
                 break;
             }
@@ -1302,7 +1302,7 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
     let session = workspace.session.id.clone();
     let channel = workspace.session.channel_id.clone();
     assert_eq!(workspace.session.server_role, "guest");
-    let before = handle.view.borrow().voice.clone();
+    let before = json!(handle.view.borrow().voice);
     handle
         .request(
             "AccountCommand",
@@ -1317,13 +1317,14 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
                 && view.workspace.session.chat_state == "ready"
             {
                 assert_eq!(view.workspace.session.server_role, "member");
+                let after = json!(view.voice);
                 for key in serde_json::to_value(&config)
                     .unwrap()
                     .as_object()
                     .unwrap()
                     .keys()
                 {
-                    assert_eq!(view.voice[key], before[key], "registration replaced {key}");
+                    assert_eq!(after[key], before[key], "registration replaced {key}");
                 }
                 break;
             }

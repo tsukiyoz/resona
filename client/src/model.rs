@@ -1,5 +1,4 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 
 pub use crate::config::ServerProfile;
 
@@ -233,7 +232,7 @@ pub struct VoiceState {
     pub volume: u16,
     pub input_gain: u16,
     pub active: bool,
-    pub channel_codec: Value,
+    pub channel_codec: Option<u8>,
     pub error: String,
     pub busy: bool,
     #[serde(rename = "speakingClientIDs")]
@@ -264,7 +263,7 @@ impl Default for VoiceState {
             volume: 100,
             input_gain: 100,
             active: false,
-            channel_codec: Value::Null,
+            channel_codec: None,
             error: String::new(),
             busy: false,
             speaking_client_ids: Vec::new(),
@@ -277,6 +276,119 @@ impl Default for VoiceState {
             input_level_db: -60,
         }
     }
+}
+
+#[cfg(feature = "audio")]
+impl From<&crate::audio::State> for VoiceState {
+    fn from(state: &crate::audio::State) -> Self {
+        let config = &state.config;
+        let processor = |spec: &crate::audio::Spec| ProcessorSpec {
+            name: spec.name.clone(),
+            backend: spec.backend.clone(),
+            params: ProcessorParams {
+                level: spec.params.level,
+                tail_ms: spec.params.tail_ms,
+                residual: spec.params.residual,
+                target: spec.params.target,
+                max_gain_db: spec.params.max_gain_db,
+                headroom_db: spec.params.headroom_db,
+            },
+        };
+        Self {
+            operation: state.operation,
+            applied_operation: state.applied_operation,
+            generation: state.generation,
+            enabled: config.enabled,
+            muted: config.muted,
+            auto_unmute_on_connect: config.auto_unmute_on_connect,
+            deafened: config.deafened,
+            input_device_id: config.input_device_id.clone(),
+            output_device_id: config.output_device_id.clone(),
+            volume: config.volume as u16,
+            input_gain: config.input_gain as u16,
+            active: state.active,
+            channel_codec: None,
+            error: state.error.clone(),
+            busy: state.busy,
+            speaking_client_ids: state.speaking_client_ids.clone(),
+            local_speaking: state.local_speaking,
+            activation_mode: config.activation_mode.clone(),
+            vad_threshold_db: config.vad_threshold_db,
+            processing: ProcessingConfig {
+                preprocess: config.processing.preprocess.each_ref().map(processor),
+                postprocess: config.processing.postprocess.each_ref().map(processor),
+            },
+            ducking: config.ducking,
+            push_to_talk_pressed: state.push_to_talk_pressed,
+            input_level_db: state.input_level_db,
+        }
+    }
+}
+
+#[cfg(all(test, feature = "audio"))]
+#[test]
+fn typed_voice_snapshot_matches_existing_deserialization() {
+    use crate::audio::{Config, Params, Processing, Spec, State};
+
+    let state = State {
+        config: Config {
+            enabled: true,
+            muted: false,
+            auto_unmute_on_connect: true,
+            deafened: true,
+            input_device_id: "mic-1".into(),
+            output_device_id: "out-2".into(),
+            volume: 185,
+            input_gain: 125,
+            activation_mode: "ptt".into(),
+            vad_threshold_db: -32,
+            processing: Processing {
+                preprocess: [
+                    Spec {
+                        name: "aec".into(),
+                        backend: "speex".into(),
+                        params: Params {
+                            tail_ms: 120,
+                            residual: true,
+                            ..Default::default()
+                        },
+                    },
+                    Spec {
+                        name: "ans".into(),
+                        backend: "speex".into(),
+                        params: Params {
+                            level: -24,
+                            ..Default::default()
+                        },
+                    },
+                ],
+                postprocess: [Spec {
+                    name: "agc".into(),
+                    backend: "webrtc".into(),
+                    params: Params {
+                        target: -12,
+                        max_gain_db: 16,
+                        headroom_db: 4,
+                        ..Default::default()
+                    },
+                }],
+            },
+            ducking: true,
+        },
+        operation: 13,
+        applied_operation: 12,
+        generation: 4,
+        active: true,
+        busy: true,
+        error: "device changed".into(),
+        local_speaking: true,
+        speaking_client_ids: vec!["2".into()],
+        push_to_talk_pressed: true,
+        input_level_db: -22,
+        ..Default::default()
+    };
+    let previous: VoiceState = serde_json::from_value(serde_json::json!(state)).unwrap();
+    assert_eq!(VoiceState::from(&state), previous);
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

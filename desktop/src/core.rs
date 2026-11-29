@@ -27,8 +27,8 @@ pub enum Incoming {
     Update(Value),
     UpdateFailed(String),
     Notifications(Value),
-    Voice(Value),
-    MicrophoneTest(Value),
+    Voice(resona_client::model::VoiceState),
+    MicrophoneTest(resona_client::model::VoiceState),
     Exited(String),
 }
 struct Request {
@@ -341,8 +341,8 @@ mod tests {
     async fn presentation_backpressure_delivers_each_field_without_workspace_flooding() {
         let initial = View {
             workspace: Arc::new(Default::default()),
-            voice: json!(0),
-            microphone_test: Value::Null,
+            voice: Default::default(),
+            microphone_test: Default::default(),
             resources: Value::Null,
             update: Value::Null,
             notifications: Value::Null,
@@ -360,7 +360,7 @@ mod tests {
                 .unwrap();
             workspace += usize::from(matches!(event, Incoming::Workspace(_)));
             voice |= matches!(event, Incoming::Voice(_));
-            state.send_modify(|view| view.voice = json!(step));
+            state.send_modify(|view| view.voice.operation = step);
             if voice {
                 break;
             }
@@ -373,11 +373,11 @@ mod tests {
     #[tokio::test]
     async fn blocked_presentation_queue_remains_cancellable() {
         let (tx, _rx) = async_channel::bounded(1);
-        tx.send(Incoming::Voice(Value::Null)).await.unwrap();
+        tx.send(Incoming::Voice(Default::default())).await.unwrap();
         let view = View {
             workspace: Arc::new(Default::default()),
-            voice: Value::Null,
-            microphone_test: Value::Null,
+            voice: Default::default(),
+            microphone_test: Default::default(),
             resources: Value::Null,
             update: Value::Null,
             notifications: Value::Null,

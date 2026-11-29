@@ -39,7 +39,7 @@ mod tests {
         assert_eq!(contract.voice.input_gain, 150);
         assert_eq!(contract.voice.processing.postprocess[0].backend, "speex");
         assert_eq!(contract.voice.output_device_id, "output-1");
-        assert_eq!(contract.voice.channel_codec, serde_json::json!(4));
+        assert_eq!(contract.voice.channel_codec, Some(4));
         assert_eq!(contract.voice.speaking_client_ids, ["42"]);
         assert!(!contract.voice.local_speaking);
     }

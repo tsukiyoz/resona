@@ -345,6 +345,14 @@ fn write_backup(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
+fn path() -> Option<PathBuf> {
+    directory().map(|directory| directory.join("native-preferences.json"))
+}
+
+pub fn directory() -> Option<PathBuf> {
+    dirs::config_dir().map(|directory| directory.join("resona"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -746,12 +754,4 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), b"previous backup");
         fs::remove_dir_all(directory).unwrap();
     }
-}
-
-fn path() -> Option<PathBuf> {
-    directory().map(|directory| directory.join("native-preferences.json"))
-}
-
-pub fn directory() -> Option<PathBuf> {
-    dirs::config_dir().map(|directory| directory.join("resona"))
 }

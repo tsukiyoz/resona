@@ -23,8 +23,8 @@ pub type Result<T> = std::result::Result<T, String>;
 #[derive(Clone)]
 pub struct View {
     pub workspace: Arc<model::Workspace>,
-    pub voice: Value,
-    pub microphone_test: Value,
+    pub voice: model::VoiceState,
+    pub microphone_test: model::VoiceState,
     pub resources: Value,
     pub update: Value,
     pub notifications: Value,
@@ -174,8 +174,8 @@ impl Core {
         let projection = Projection::new(profiles);
         let (publish, view) = watch::channel(View {
             workspace: Arc::new(projection.workspace.clone()),
-            voice: json!(model::VoiceState::default()),
-            microphone_test: json!(model::VoiceState::default()),
+            voice: model::VoiceState::default(),
+            microphone_test: model::VoiceState::default(),
             resources: json!({"state":"idle","generation":0,"sessionID":"","error":""}),
             update: json!(*update_status.borrow()),
             notifications: json!({}),
@@ -357,21 +357,21 @@ impl App {
             };
             self.audio.route(route, sender).ok();
         }
-        let mut voice = json!(state);
-        voice["channelCodec"] = json!(4);
+        let mut voice = model::VoiceState::from(&state);
+        voice.channel_codec = Some(4);
         let monitor = if local.monitor_restore.is_some() {
             voice.clone()
         } else {
-            json!(model::VoiceState {
+            model::VoiceState {
                 generation: state.generation,
                 operation: state.operation,
                 applied_operation: state.applied_operation,
                 ..Default::default()
-            })
+            }
         };
         if local.monitor_restore.is_some() {
-            voice["muted"] = json!(true);
-            voice["active"] = json!(false);
+            voice.muted = true;
+            voice.active = false;
         }
         self.publish.send_modify(|v| {
             if workspace && (present||critical) {
@@ -409,7 +409,7 @@ impl App {
                 .is_ok()
             {
                 self.publish.send_modify(|v| {
-                    v.voice["error"] = json!(format!("麦克风启动失败，已静音收听：{error}"))
+                    v.voice.error = format!("麦克风启动失败，已静音收听：{error}")
                 });
             }
         }
@@ -469,7 +469,7 @@ impl App {
                 }
                 self.refresh(true);
                 self.publish
-                    .send_modify(|v| v.voice["error"] = json!(error.message()));
+                    .send_modify(|v| v.voice.error = error.message().into());
             }
             return Err(error.message().into());
         }
@@ -641,8 +641,8 @@ impl App {
             ),
             "GetCoreInfo" => Ok(json!(self.options.info)),
             "GetWorkspace" => Ok(self.workspace()),
-            "GetVoiceState" => Ok(self.publish.borrow().voice.clone()),
-            "GetMicrophoneTestState" => Ok(self.publish.borrow().microphone_test.clone()),
+            "GetVoiceState" => Ok(json!(self.publish.borrow().voice)),
+            "GetMicrophoneTestState" => Ok(json!(self.publish.borrow().microphone_test)),
             "GetAudioDevices" => tokio::task::spawn_blocking(audio::Device::list)
                 .await
                 .map_err(|_| "无法枚举音频设备")?
@@ -993,16 +993,16 @@ impl App {
                                 self.lock().monitor_restore = None;
                                 self.refresh(true);
                             }
-                            result.map(|_| self.publish.borrow().microphone_test.clone())
+                            result.map(|_| json!(self.publish.borrow().microphone_test))
                         }
-                        None => Ok(self.publish.borrow().microphone_test.clone()),
+                        None => Ok(json!(self.publish.borrow().microphone_test)),
                     }
                 }
             }
             "SetPushToTalk" => {
                 self.audio
                     .ptt(params["pressed"].as_bool().unwrap_or(false))?;
-                Ok(self.publish.borrow().voice.clone())
+                Ok(json!(self.publish.borrow().voice))
             }
             "SetInputGain" | "SetOutputGain" => {
                 let _operation = self.voice_operation.lock().await;
@@ -1663,8 +1663,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stopped["enabled"], false);
-        assert_eq!(handle.view.borrow().microphone_test, stopped);
-        assert!(stopped["operation"].as_u64() > started["operation"].as_u64());
+        assert_eq!(json!(handle.view.borrow().microphone_test), stopped);
+        assert!(!started.muted);
+        assert!(handle.view.borrow().microphone_test.operation > started.operation);
         assert!(handle.app.audio.state.borrow().config.enabled);
         core.close().await;
     }

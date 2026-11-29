@@ -21,44 +21,6 @@ use std::borrow::Cow;
 struct Assets;
 gpui_kit::assets::icon_assets!(ChannelIcons, [Shield]);
 
-#[cfg(test)]
-mod asset_tests {
-    use super::*;
-
-    #[test]
-    fn channel_permission_and_existing_icons_are_bundled() {
-        for path in [
-            gpui_kit::assets::IconName::Shield.path(),
-            gpui_kit::assets::IconName::CircleAlert.path(),
-            "resona.svg".into(),
-            "resona-dark.svg".into(),
-        ] {
-            let bytes = Assets.load(&path).unwrap().expect("icon must be bundled");
-            assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
-            assert!(Assets.list("").unwrap().contains(&path));
-        }
-    }
-
-    #[test]
-    fn vector_logos_render_in_color_without_growing_the_old_png_cache() {
-        let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(Assets));
-        for (bytes, background) in [
-            (crate::app_icon::LIGHT, [255, 255, 255, 255]),
-            (crate::app_icon::DARK, [21, 19, 17, 255]),
-        ] {
-            let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, bytes.to_vec())
-                .to_image_data(renderer.clone())
-                .expect("logo must render through the actual GPUI image path");
-            assert_eq!(image.size(0).width.0, 256);
-            assert_eq!(image.size(0).height.0, 256);
-            let pixels = image.as_bytes(0).unwrap();
-            let offset = (128 * 256 + 128) * 4;
-            assert_eq!(&pixels[offset..offset + 4], &background);
-            assert_eq!(pixels[3], 0, "rounded corners stay transparent");
-        }
-    }
-}
-
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let asset: Option<&'static [u8]> = match path {
@@ -177,4 +139,42 @@ fn main() -> Result<()> {
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+
+    #[test]
+    fn channel_permission_and_existing_icons_are_bundled() {
+        for path in [
+            gpui_kit::assets::IconName::Shield.path(),
+            gpui_kit::assets::IconName::CircleAlert.path(),
+            "resona.svg".into(),
+            "resona-dark.svg".into(),
+        ] {
+            let bytes = Assets.load(&path).unwrap().expect("icon must be bundled");
+            assert!(std::str::from_utf8(&bytes).unwrap().contains("<svg"));
+            assert!(Assets.list("").unwrap().contains(&path));
+        }
+    }
+
+    #[test]
+    fn vector_logos_render_in_color_without_growing_the_old_png_cache() {
+        let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(Assets));
+        for (bytes, background) in [
+            (crate::app_icon::LIGHT, [255, 255, 255, 255]),
+            (crate::app_icon::DARK, [21, 19, 17, 255]),
+        ] {
+            let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, bytes.to_vec())
+                .to_image_data(renderer.clone())
+                .expect("logo must render through the actual GPUI image path");
+            assert_eq!(image.size(0).width.0, 256);
+            assert_eq!(image.size(0).height.0, 256);
+            let pixels = image.as_bytes(0).unwrap();
+            let offset = (128 * 256 + 128) * 4;
+            assert_eq!(&pixels[offset..offset + 4], &background);
+            assert_eq!(pixels[3], 0, "rounded corners stay transparent");
+        }
+    }
 }

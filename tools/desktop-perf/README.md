@@ -84,6 +84,32 @@ Windows CSV 自带进程组，不再接受 `--group`。请把 Windows CSV 与同
 
 工具只读取进程，不会自动连接 服务器 或进入频道。涉及用户服务器的测试仍须遵守仓库要求，只在 Resona 专用测试频道进行。
 
+## 2026-11-29 桌面改动对照
+
+基线是 `f5ad6d3`（切分支前的 main），实验组是 `feature/tsukiyo/desktop-20261129_improve` 的提交。两版都用 Windows x64 release **便携包**，记录完整提交号；`v0.6.0` tag 比基线早一笔提交。已有匹配提交号的 Windows build 产物可直接复用；本地构建见 [Windows x64 构建](../../docs/windows-build.md)。两版分别解压，保留 EXE 和同目录 DLL。依次运行，测试前退出另一个版本及已安装的 Resona。
+
+在同一台机器保持电源模式、分辨率/DPI、音量、设备、频道/人数、编解码和 3A 一致。每项先预热 10 秒，采样 120 秒，按 A/B、B/A、A/B 顺序做三轮：
+
+| 场景 | 操作 |
+| --- | --- |
+| `offline-minimized` | 不连接服务器，将窗口最小化后静置。 |
+| `connected-listening` | 用专用测试频道，麦克风静音，保持收听；两版播放同一段远端音源。 |
+| `voice-vad-noise` | 用相同录音和固定电平输入，保留说话与停顿，核对能发送和收听。 |
+| `game-ptt` | 固定游戏场景、画质和帧率限制，Resona 最小化，用同一节奏按下和松开 PTT；请对端确认松开即停。 |
+
+每轮先用 `list` 获得当前 PID。以下以基线首轮、PID `1234` 为例；复测时换 PID、场景、版本标签和输出目录。实验组也使用 `resona` 标签，便于逐项比较两份报告：
+
+```powershell
+.\desktop-perf.exe list
+.\desktop-perf.exe collect --group resona=1234 --warmup 10s --duration 120s --interval 1s --scenario offline-minimized --out base-idle-01
+.\desktop-perf.exe analyze --input base-idle-01/samples.csv --baseline resona --out base-idle-01-report
+.\gpu-sample.ps1 -ProcessName resona-desktop -Seconds 120 -Label base-idle-01 -Json base-idle-01-gpu.json
+```
+
+GPU 脚本单独采一轮，保持同样的窗口状态；最小化后不要恢复窗口看进度。比较各轮 CPU 单核口径均值/P95、Private Commit、Working Set 和 GPU，先看差异是否超过同版本轮间波动。若要判断游戏影响，再用同一个帧时间工具测相同场景下的无 Resona、基线和实验组，记录 P95/P99 帧时间及 1% low。保留原始 `samples.csv`、`capture.json`、报告和 GPU JSON；单次 CPU 或 GPU 下降不能说明音质或游戏体验提升。
+
+聊天另外做一轮功能回归：进有历史的测试频道，上翻一页，在分页期间切频道或退出，检查旧消息、草稿与滚动位置不会串频道；返回底部后再发一条消息，检查回执、日期行与表情仍正常。这一轮单记结果，不混入空闲采样。
+
 ## 开发与验证
 
 本工具复用根模块已有的 `golang.org/x/sys/windows`，不导入客户端、Wails 或音频包，不需要 CGO：
