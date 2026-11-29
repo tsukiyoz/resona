@@ -1172,17 +1172,16 @@ impl ResonaApp {
                 self.start_core(window, cx);
             }
             Incoming::Notifications(value) => {
-                if let Ok(mut workspace) = serde_json::from_value::<Workspace>(value) {
-                    if workspace.session.id == self.workspace.session.id
-                        && self.workspace.connected()
-                    {
-                        if workspace.session.chat_epoch != self.workspace.session.chat_epoch {
-                            workspace
-                                .notifications
-                                .retain(|notification| notification.kind == "poke");
-                        }
-                        self.process_notifications(&workspace);
+                if let Ok(mut workspace) = serde_json::from_value::<Workspace>(value)
+                    && workspace.session.id == self.workspace.session.id
+                    && self.workspace.connected()
+                {
+                    if workspace.session.chat_epoch != self.workspace.session.chat_epoch {
+                        workspace
+                            .notifications
+                            .retain(|notification| notification.kind == "poke");
                     }
+                    self.process_notifications(&workspace);
                 }
             }
             Incoming::ResourceSync(value) => {
@@ -1324,13 +1323,9 @@ impl ResonaApp {
                     (Some(Pending::ChatRetry(session, channel, epoch)), result) => {
                         if self.workspace.session.id == session
                             && self.workspace.session.channel_id == channel
+                            && let Err(error) = result
                         {
-                            if let Err(error) = result {
-                                self.request_failed(
-                                    Pending::ChatRetry(session, channel, epoch),
-                                    error,
-                                );
-                            }
+                            self.request_failed(Pending::ChatRetry(session, channel, epoch), error);
                         }
                     }
                     (Some(pending @ Pending::ChatHistory(..)), result) => {
@@ -1339,11 +1334,11 @@ impl ResonaApp {
                         }
                     }
                     (Some(Pending::ResourceInterest(generation)), result) => {
-                        if generation == self.resource_generation {
-                            if let Err(error) = result {
-                                self.resource_state = ResourceState::Failed;
-                                self.resource_error = error;
-                            }
+                        if generation == self.resource_generation
+                            && let Err(error) = result
+                        {
+                            self.resource_state = ResourceState::Failed;
+                            self.resource_error = error;
                         }
                     }
                     (Some(Pending::ChannelMutation { session, revision }), result) => {
@@ -1355,10 +1350,11 @@ impl ResonaApp {
                         }
                     }
                     (Some(Pending::ChannelOrder(session)), result) => {
-                        if !self.closing && self.workspace.session.id == session {
-                            if let Err(error) = result {
-                                self.error = format!("频道排序：{error}");
-                            }
+                        if !self.closing
+                            && self.workspace.session.id == session
+                            && let Err(error) = result
+                        {
+                            self.error = format!("频道排序：{error}");
                         }
                     }
                     (Some(Pending::ClaimOwner { session, revision }), result) => {
@@ -1392,20 +1388,17 @@ impl ResonaApp {
                                     .map_err(|error| error.to_string())
                             }) {
                                 Ok(workspace) => {
-                                    if workspace.session.id == target.session {
-                                        if let Some(updated) = workspace.users.iter().find(|u| {
+                                    if workspace.session.id == target.session
+                                        && let Some(updated) = workspace.users.iter().find(|u| {
                                             u.id == target.user && u.instance == target.instance
-                                        }) {
-                                            if let Some(user) =
-                                                self.workspace.users.iter_mut().find(|u| {
-                                                    u.id == target.user
-                                                        && u.instance == target.instance
-                                                })
-                                            {
-                                                user.playback_volume = updated.playback_volume;
-                                                user.playback_muted = updated.playback_muted;
-                                            }
-                                        }
+                                        })
+                                        && let Some(user) =
+                                            self.workspace.users.iter_mut().find(|u| {
+                                                u.id == target.user && u.instance == target.instance
+                                            })
+                                    {
+                                        user.playback_volume = updated.playback_volume;
+                                        user.playback_muted = updated.playback_muted;
                                     }
                                 }
                                 Err(error) => self.user_playback_failed(target, error),
@@ -1853,13 +1846,12 @@ impl ResonaApp {
                     });
                 }
                 self.chat.update_messages(&self.workspace, &workspace);
-                if let Some(Modal::Channel { session, .. }) = &self.modal {
-                    if !workspace.connected()
+                if let Some(Modal::Channel { session, .. }) = &self.modal
+                    && (!workspace.connected()
                         || workspace.session.id != *session
-                        || !workspace.session.can_manage_channels
-                    {
-                        self.close_modal(window, cx);
-                    }
+                        || !workspace.session.can_manage_channels)
+                {
+                    self.close_modal(window, cx);
                 }
                 if let Some(Modal::Ownership { session }) = &self.modal {
                     if !workspace.connected() || workspace.session.id != *session {
@@ -2113,10 +2105,9 @@ impl ResonaApp {
         self.hotkey_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(hotkey) = self.hotkey.take()
             && let Some(manager) = &self.hotkey_manager
+            && let Err(error) = manager.unregister(hotkey)
         {
-            if let Err(error) = manager.unregister(hotkey) {
-                self.hotkey_error = format!("无法释放快捷键：{error}");
-            }
+            self.hotkey_error = format!("无法释放快捷键：{error}");
         }
         self.hotkey_attempt = None;
     }
@@ -5353,11 +5344,10 @@ impl ResonaApp {
                     .child(self.playback_input_error.clone()),
             );
         }
-        if let Some((failed, error)) = &self.playback_error {
-            if failed == &target {
-                controls =
-                    controls.child(div().text_xs().text_color(color(RED)).child(error.clone()));
-            }
+        if let Some((failed, error)) = &self.playback_error
+            && failed == &target
+        {
+            controls = controls.child(div().text_xs().text_color(color(RED)).child(error.clone()));
         }
         if pending || muted || unavailable {
             controls = controls.child(div().text_xs().text_color(color(MUTED)).child(
@@ -5426,12 +5416,11 @@ impl ResonaApp {
                 .child(div().text_xs().text_color(color(MUTED)).child("已断开连接"))
                 .into_any_element();
         }
-        if let DetailSelection::User(id) = selection {
-            if let Some(user) = self.workspace.users.iter().find(|user| &user.id == id) {
-                if !user.is_self {
-                    section = section.child(self.render_user_playback(user, view));
-                }
-            }
+        if let DetailSelection::User(id) = selection
+            && let Some(user) = self.workspace.users.iter().find(|user| &user.id == id)
+            && !user.is_self
+        {
+            section = section.child(self.render_user_playback(user, view));
         }
         if !self.detail_error.is_empty() {
             let selection = selection.clone();
@@ -10107,17 +10096,19 @@ mod tests {
 
     #[test]
     fn viewed_bookmark_never_borrows_another_servers_channels() {
-        let mut workspace = Workspace::default();
-        workspace.servers = vec![
-            crate::model::ServerProfile {
-                id: "a".into(),
-                ..Default::default()
-            },
-            crate::model::ServerProfile {
-                id: "b".into(),
-                ..Default::default()
-            },
-        ];
+        let mut workspace = Workspace {
+            servers: vec![
+                crate::model::ServerProfile {
+                    id: "a".into(),
+                    ..Default::default()
+                },
+                crate::model::ServerProfile {
+                    id: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
         workspace.channels.push(crate::model::Channel::default());
         workspace.session.server_id = "a".into();
         workspace.session.mode = "connected".into();
