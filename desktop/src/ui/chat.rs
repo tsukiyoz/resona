@@ -726,7 +726,7 @@ impl ResonaApp {
                                                         let session = this.workspace.session.id.clone();
                                                         let channel = this.workspace.session.channel_id.clone();
                                                         let epoch = this.workspace.session.chat_epoch;
-                                                        this.workspace.session.chat_state = "loading".into();
+                                                    Arc::make_mut(&mut this.workspace).session.chat_state = "loading".into();
                                                         this.pending.retain(|_, pending| !matches!(pending.action, Pending::ChatRetry(..)));
                                                         this.request(
                                                             "RetryChannelChat",

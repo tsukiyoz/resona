@@ -30,6 +30,10 @@ use gpui_kit::{
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, img, prelude::*, px, rems, svg,
 };
+use resona_client::{
+    model::{Notification, Session},
+    updates,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -418,7 +422,7 @@ pub struct ResonaApp {
     panel_drag: Option<PanelDrag>,
     logos: [Arc<Image>; 2],
     core: Option<CoreClient>,
-    workspace: Workspace,
+    workspace: Arc<Workspace>,
     voice: VoiceState,
     microphone_test: VoiceState,
     microphone_revision: u64,
@@ -458,7 +462,7 @@ pub struct ResonaApp {
     core_info: Option<Value>,
     diagnostic_error: String,
     build_info_error: String,
-    update_status: Value,
+    update_status: updates::Status,
     update_notice: String,
     preference_revision: u64,
     preference_save_order: Arc<Mutex<u64>>,
@@ -770,7 +774,7 @@ impl ResonaApp {
             logos: [crate::app_icon::DARK, crate::app_icon::LIGHT]
                 .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()))),
             core: None,
-            workspace: Workspace::default(),
+            workspace: Arc::default(),
             voice: VoiceState::default(),
             microphone_test: VoiceState::default(),
             microphone_revision: 0,
@@ -810,7 +814,10 @@ impl ResonaApp {
             core_info: None,
             diagnostic_error: String::new(),
             build_info_error: String::new(),
-            update_status: json!({"state":"idle"}),
+            update_status: updates::Status {
+                state: "idle".into(),
+                ..Default::default()
+            },
             update_notice: String::new(),
             preference_revision: 0,
             preference_save_order: Arc::new(Mutex::new(0)),
@@ -1060,7 +1067,7 @@ impl ResonaApp {
             }
             Pending::ChatRetry(session, channel, epoch) => {
                 if chat_retry_is_current(&self.workspace, &session, &channel, epoch) {
-                    self.workspace.session.chat_state = "failed".into();
+                    Arc::make_mut(&mut self.workspace).session.chat_state = "failed".into();
                     self.error = error;
                 }
             }
@@ -1147,12 +1154,12 @@ impl ResonaApp {
         }
         let mut repaint = true;
         match incoming {
-            Incoming::Update(value) => {
+            Incoming::Update(status) => {
                 if self.core.is_some() {
-                    if value["state"] != "idle" {
+                    if status.state != "idle" {
                         self.update_notice.clear();
                     }
-                    self.update_status = value;
+                    self.update_status = status;
                 }
             }
             Incoming::UpdateFailed(error) => {
@@ -1160,7 +1167,7 @@ impl ResonaApp {
                 self.closing = false;
                 self.updating = false;
                 self.pending.clear();
-                self.workspace = Workspace::default();
+                self.workspace = Arc::default();
                 self.voice = VoiceState::default();
                 self.microphone_test = VoiceState::default();
                 self.resource_interest = None;
@@ -1171,36 +1178,28 @@ impl ResonaApp {
                 self.modal = Some(Modal::About);
                 self.start_core(window, cx);
             }
-            Incoming::Notifications(value) => {
-                if let Ok(mut workspace) = serde_json::from_value::<Workspace>(value)
-                    && workspace.session.id == self.workspace.session.id
-                    && self.workspace.connected()
-                {
-                    if workspace.session.chat_epoch != self.workspace.session.chat_epoch {
-                        workspace
-                            .notifications
-                            .retain(|notification| notification.kind == "poke");
-                    }
-                    self.process_notifications(&workspace);
+            Incoming::Notifications(view) => {
+                if view.session.id == self.workspace.session.id && self.workspace.connected() {
+                    let same_epoch = view.session.chat_epoch == self.workspace.session.chat_epoch;
+                    self.process_notifications(
+                        &view.session,
+                        view.notifications
+                            .iter()
+                            .filter(|notification| same_epoch || notification.kind == "poke"),
+                    );
                 }
             }
-            Incoming::ResourceSync(value) => {
+            Incoming::ResourceSync(view) => {
+                let status = view.status;
                 if self.core.is_some()
-                    && value.get("generation").and_then(Value::as_u64)
-                        == Some(self.resource_generation)
-                    && resource_session_matches(
-                        &self.workspace,
-                        value["sessionID"].as_str().unwrap_or(""),
-                    )
+                    && status.generation == self.resource_generation
+                    && resource_session_matches(&self.workspace, &status.session_id)
                 {
-                    if value["workspace"].is_object() {
-                        self.apply_workspace(value["workspace"].clone(), window, cx);
+                    if let Some(workspace) = view.workspace {
+                        self.apply_workspace(workspace, window, cx);
                     }
-                    self.resource_state = next_resource_state(
-                        self.resource_state,
-                        value["state"].as_str().unwrap_or("idle"),
-                    );
-                    self.resource_error = value["error"].as_str().unwrap_or("").into();
+                    self.resource_state = next_resource_state(self.resource_state, &status.state);
+                    self.resource_error = status.error;
                     if self.resource_state == ResourceState::Failed {
                         self.channel_error = "资源同步失败，请关闭此窗口后重试".into();
                         self.ownership_error = self.channel_error.clone();
@@ -1213,7 +1212,7 @@ impl ResonaApp {
                     }
                 }
             }
-            Incoming::Workspace(value) => self.apply_workspace(value, window, cx),
+            Incoming::Workspace(workspace) => self.apply_workspace(workspace, window, cx),
             Incoming::Voice(value) => {
                 if self.core.is_some() {
                     repaint = self.apply_voice_snapshot(value);
@@ -1238,20 +1237,21 @@ impl ResonaApp {
                 }
                 self.core = None;
                 self.pending.clear();
-                self.workspace.session.mode = "failed".into();
-                self.workspace.session.error = error;
-                self.workspace.session.switching_channel_id.clear();
-                self.workspace.session.sending_message_id.clear();
-                for channel in &mut self.workspace.channels {
+                let workspace = Arc::make_mut(&mut self.workspace);
+                workspace.session.mode = "failed".into();
+                workspace.session.error = error;
+                workspace.session.switching_channel_id.clear();
+                workspace.session.sending_message_id.clear();
+                for channel in &mut workspace.channels {
                     channel.members = 0;
                 }
-                for message in &mut self.workspace.messages {
+                for message in &mut workspace.messages {
                     if message.status == "sending" {
                         message.status = "unconfirmed".into();
                         message.error = "核心退出，无法确认消息是否送达".into();
                     }
                 }
-                self.workspace.users.clear();
+                workspace.users.clear();
                 self.clear_selected_details();
                 self.voice.enabled = false;
                 self.voice.active = false;
@@ -1308,7 +1308,7 @@ impl ResonaApp {
                                 && !self.closing;
                             match result {
                                 Ok(value) => {
-                                    self.apply_workspace(value, window, cx);
+                                    self.apply_workspace_reply(value, window, cx);
                                     if current {
                                         self.account_notice = "操作已完成".into();
                                         self.account_mode = "password";
@@ -1366,9 +1366,10 @@ impl ResonaApp {
                                 Ok(workspace) if workspace.session.id == session => {
                                     // Events can be newer than this reply; merge only ownership metadata.
                                     if workspace.session.server_role == "owner" {
-                                        self.workspace.session.server_role =
-                                            workspace.session.server_role;
-                                        self.workspace.session.can_claim_owner = false;
+                                        let session =
+                                            &mut Arc::make_mut(&mut self.workspace).session;
+                                        session.server_role = workspace.session.server_role;
+                                        session.can_claim_owner = false;
                                         self.ownership_error.clear();
                                         self.modal_focus.focus(window, cx);
                                     }
@@ -1392,8 +1393,10 @@ impl ResonaApp {
                                         && let Some(updated) = workspace.users.iter().find(|u| {
                                             u.id == target.user && u.instance == target.instance
                                         })
-                                        && let Some(user) =
-                                            self.workspace.users.iter_mut().find(|u| {
+                                        && let Some(user) = Arc::make_mut(&mut self.workspace)
+                                            .users
+                                            .iter_mut()
+                                            .find(|u| {
                                                 u.id == target.user && u.instance == target.instance
                                             })
                                     {
@@ -1406,20 +1409,20 @@ impl ResonaApp {
                         }
                     }
                     (Some(Pending::DeleteServer(server_id)), Ok(value)) => {
-                        self.apply_workspace(value, window, cx);
+                        self.apply_workspace_reply(value, window, cx);
                         if delete_modal_matches(self.modal.as_ref(), &server_id) {
                             self.close_modal(window, cx);
                             self.server_error.clear();
                         }
                     }
                     (Some(Pending::Workspace(_)), Ok(value)) => {
-                        self.apply_workspace(value, window, cx);
+                        self.apply_workspace_reply(value, window, cx);
                     }
                     (Some(pending @ Pending::DeleteServer(_)), Err(error)) => {
                         self.request_failed(pending, error);
                     }
                     (Some(Pending::SaveServer(revision)), Ok(value)) => {
-                        self.apply_workspace(value, window, cx);
+                        self.apply_workspace_reply(value, window, cx);
                         if revision == self.server_form_revision
                             && matches!(self.modal, Some(Modal::Server { .. }))
                         {
@@ -1456,7 +1459,7 @@ impl ResonaApp {
                     (Some(Pending::Connect(_, _, revision)), _)
                         if revision != self.connect_revision || self.closing => {}
                     (Some(Pending::Connect(_server_id, keep_modal, _)), Ok(value)) => {
-                        self.apply_workspace(value, window, cx);
+                        self.apply_workspace_reply(value, window, cx);
                         if !keep_modal || self.workspace.connected() {
                             self.close_modal(window, cx);
                         } else {
@@ -1644,7 +1647,10 @@ impl ResonaApp {
                     }
                     (Some(Pending::Update(method)), Ok(value)) => {
                         if method == "GetUpdateStatus" {
-                            self.update_status = value;
+                            match serde_json::from_value(value) {
+                                Ok(status) => self.update_status = status,
+                                Err(error) => self.update_notice = format!("更新状态无效：{error}"),
+                            }
                         } else if method == "InstallUpdate" && !self.closing {
                             self.updating = true;
                             self.begin_shutdown(window, cx);
@@ -1688,7 +1694,7 @@ impl ResonaApp {
                     (Some(Pending::Notification), Ok(_)) => {}
                     (Some(Pending::Send(submitted)), Ok(value)) => {
                         self.register_submitted_draft(&value, submitted);
-                        self.apply_workspace(value, window, cx);
+                        self.apply_workspace_reply(value, window, cx);
                     }
                     (Some(Pending::Connect(server_id, _, _)), Err(error)) => {
                         self.connect_error = error;
@@ -1828,149 +1834,153 @@ impl ResonaApp {
         }
     }
 
-    fn apply_workspace(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
-        match serde_json::from_value::<Workspace>(value) {
-            Ok(workspace) => {
-                if workspace.revision < self.workspace.revision {
-                    return;
+    fn apply_workspace_reply(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
+        match serde_json::from_value(value) {
+            Ok(workspace) => self.apply_workspace(Arc::new(workspace), window, cx),
+            Err(error) => self.error = format!("核心工作区格式无效：{error}"),
+        }
+    }
+
+    fn apply_workspace(
+        &mut self,
+        workspace: Arc<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if workspace.revision < self.workspace.revision {
+            return;
+        }
+        if workspace.session.id != self.workspace.session.id
+            || workspace.session.account_uid != self.workspace.session.account_uid
+        {
+            self.clear_account_secrets(window, cx);
+            self.account_mode = "password";
+            self.account_revision = self.account_revision.wrapping_add(1);
+            self.account_notice.clear();
+            self.account_nickname.update(cx, |input, cx| {
+                input.set_value(workspace.session.nickname.clone(), window, cx)
+            });
+        }
+        self.chat.update_messages(&self.workspace, &workspace);
+        if let Some(Modal::Channel { session, .. }) = &self.modal
+            && (!workspace.connected()
+                || workspace.session.id != *session
+                || !workspace.session.can_manage_channels)
+        {
+            self.close_modal(window, cx);
+        }
+        if let Some(Modal::Ownership { session }) = &self.modal {
+            if !workspace.connected() || workspace.session.id != *session {
+                self.close_modal(window, cx);
+            } else if workspace.session.server_role == "owner" || !workspace.session.can_claim_owner
+            {
+                if self.workspace.session.can_claim_owner {
+                    self.modal_focus.focus(window, cx);
                 }
-                if workspace.session.id != self.workspace.session.id
-                    || workspace.session.account_uid != self.workspace.session.account_uid
-                {
-                    self.clear_account_secrets(window, cx);
-                    self.account_mode = "password";
-                    self.account_revision = self.account_revision.wrapping_add(1);
-                    self.account_notice.clear();
-                    self.account_nickname.update(cx, |input, cx| {
-                        input.set_value(workspace.session.nickname.clone(), window, cx)
-                    });
+                self.claim_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.ownership_error.clear();
+            }
+        }
+        if let Some(Modal::Kick { target, .. }) = &self.modal
+            && (!workspace.connected() || workspace.session.id != target.session)
+        {
+            self.close_modal(window, cx);
+        }
+        let detail_update = self
+            .detail_selection
+            .as_ref()
+            .map(|selection| detail_selection_change(selection, &self.workspace, &workspace))
+            .unwrap_or(DetailChange::Keep);
+        let refresh_details = if detail_update == DetailChange::Refresh {
+            self.detail_selection.clone()
+        } else {
+            None
+        };
+        if detail_update == DetailChange::Clear {
+            self.clear_selected_details();
+        }
+        if workspace.session.id != self.workspace.session.id
+            || workspace.connected() != self.workspace.connected()
+        {
+            self.resource_interest = None;
+            self.resource_state = if workspace.connected() {
+                ResourceState::Syncing
+            } else {
+                ResourceState::Idle
+            };
+            self.resource_error.clear();
+        }
+        if workspace.session.id != self.workspace.session.id {
+            self.poke_notices.clear();
+            self.queued_voice = None;
+            self.voice_target = None;
+            self.voice = VoiceState::default();
+            self.icon_requested.clear();
+            self.icon_failures.clear();
+            self.icon_cache.clear();
+            self.icon_sizes.clear();
+            self.set_push_to_talk(false, cx);
+        }
+        if !workspace.connected() {
+            self.poke_notices.clear();
+            self.device_menu = None;
+            self.detail_value = None;
+        }
+        self.chat
+            .switch_draft(&self.workspace, &workspace, window, cx);
+        if self.selected_server != "__preview__"
+            && !workspace
+                .servers
+                .iter()
+                .any(|server| server.id == self.selected_server)
+        {
+            self.selected_server = if workspace.session.server_id.is_empty() {
+                workspace
+                    .servers
+                    .first()
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default()
+            } else {
+                workspace.session.server_id.clone()
+            };
+        }
+        self.update_icon_cache(&workspace);
+        self.process_notifications(&workspace.session, &workspace.notifications);
+        self.reconcile_submitted_drafts(&workspace, window, cx);
+        if let Some(Modal::Password { server_id }) = &self.modal
+            && workspace.session.server_id == *server_id
+        {
+            if workspace.connected() {
+                self.password_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.modal = None;
+                self.connect_error.clear();
+                if window.is_window_active() {
+                    self.focus.focus(window, cx);
                 }
-                self.chat.update_messages(&self.workspace, &workspace);
-                if let Some(Modal::Channel { session, .. }) = &self.modal
-                    && (!workspace.connected()
-                        || workspace.session.id != *session
-                        || !workspace.session.can_manage_channels)
-                {
-                    self.close_modal(window, cx);
-                }
-                if let Some(Modal::Ownership { session }) = &self.modal {
-                    if !workspace.connected() || workspace.session.id != *session {
-                        self.close_modal(window, cx);
-                    } else if workspace.session.server_role == "owner"
-                        || !workspace.session.can_claim_owner
-                    {
-                        if self.workspace.session.can_claim_owner {
-                            self.modal_focus.focus(window, cx);
-                        }
-                        self.claim_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        self.ownership_error.clear();
-                    }
-                }
-                if let Some(Modal::Kick { target, .. }) = &self.modal
-                    && (!workspace.connected() || workspace.session.id != target.session)
-                {
-                    self.close_modal(window, cx);
-                }
-                let detail_update = self
-                    .detail_selection
-                    .as_ref()
-                    .map(|selection| {
-                        detail_selection_change(selection, &self.workspace, &workspace)
-                    })
-                    .unwrap_or(DetailChange::Keep);
-                let refresh_details = if detail_update == DetailChange::Refresh {
-                    self.detail_selection.clone()
+            } else if workspace.session.mode == "failed" {
+                self.connect_error = if workspace.session.credential_error.is_empty() {
+                    workspace.session.error.clone()
                 } else {
-                    None
+                    workspace.session.credential_error.clone()
                 };
-                if detail_update == DetailChange::Clear {
-                    self.clear_selected_details();
-                }
-                if workspace.session.id != self.workspace.session.id
-                    || workspace.connected() != self.workspace.connected()
-                {
-                    self.resource_interest = None;
-                    self.resource_state = if workspace.connected() {
-                        ResourceState::Syncing
-                    } else {
-                        ResourceState::Idle
-                    };
-                    self.resource_error.clear();
-                }
-                if workspace.session.id != self.workspace.session.id {
-                    self.poke_notices.clear();
-                    self.queued_voice = None;
-                    self.voice_target = None;
-                    self.voice = VoiceState::default();
-                    self.icon_requested.clear();
-                    self.icon_failures.clear();
-                    self.icon_cache.clear();
-                    self.icon_sizes.clear();
-                    self.set_push_to_talk(false, cx);
-                }
-                if !workspace.connected() {
-                    self.poke_notices.clear();
-                    self.device_menu = None;
-                    self.detail_value = None;
-                }
-                self.chat
-                    .switch_draft(&self.workspace, &workspace, window, cx);
-                if self.selected_server != "__preview__"
-                    && !workspace
-                        .servers
-                        .iter()
-                        .any(|server| server.id == self.selected_server)
-                {
-                    self.selected_server = if workspace.session.server_id.is_empty() {
-                        workspace
-                            .servers
-                            .first()
-                            .map(|s| s.id.clone())
-                            .unwrap_or_default()
-                    } else {
-                        workspace.session.server_id.clone()
-                    };
-                }
-                self.update_icon_cache(&workspace);
-                self.process_notifications(&workspace);
-                self.reconcile_submitted_drafts(&workspace, window, cx);
-                if let Some(Modal::Password { server_id }) = &self.modal
-                    && workspace.session.server_id == *server_id
-                {
-                    if workspace.connected() {
-                        self.password_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        self.modal = None;
-                        self.connect_error.clear();
-                        if window.is_window_active() {
-                            self.focus.focus(window, cx);
-                        }
-                    } else if workspace.session.mode == "failed" {
-                        self.connect_error = if workspace.session.credential_error.is_empty() {
-                            workspace.session.error.clone()
-                        } else {
-                            workspace.session.credential_error.clone()
-                        };
-                    }
-                }
-                self.workspace = workspace;
-                if visible_text_channel(&self.workspace, &self.selected_server).is_none() {
-                    self.chat.resize_drag = None;
-                }
-                if let Some(selection) = refresh_details {
-                    self.select_details(selection, cx);
-                } else {
-                    if let Some(selection) = &self.detail_selection {
-                        let next = native_detail_value(&self.workspace, selection);
-                        if next != self.detail_value {
-                            self.detail_value = next;
-                            self.detail_error.clear();
-                        }
-                    }
+            }
+        }
+        self.workspace = workspace;
+        if visible_text_channel(&self.workspace, &self.selected_server).is_none() {
+            self.chat.resize_drag = None;
+        }
+        if let Some(selection) = refresh_details {
+            self.select_details(selection, cx);
+        } else {
+            if let Some(selection) = &self.detail_selection {
+                let next = native_detail_value(&self.workspace, selection);
+                if next != self.detail_value {
+                    self.detail_value = next;
+                    self.detail_error.clear();
                 }
             }
-            Err(error) => self.error = format!("核心工作区格式无效：{error}"),
         }
     }
 
@@ -2376,11 +2386,15 @@ impl ResonaApp {
         cx.notify();
     }
 
-    fn process_notifications(&mut self, workspace: &Workspace) {
+    fn process_notifications<'a>(
+        &mut self,
+        session: &Session,
+        notifications: impl IntoIterator<Item = &'a Notification>,
+    ) {
         if self.closing {
             return;
         }
-        for notification in &workspace.notifications {
+        for notification in notifications {
             if self.seen_notifications.contains(&notification.id) {
                 continue;
             }
@@ -2391,7 +2405,7 @@ impl ResonaApp {
                     self.seen_notifications.remove(&id);
                 }
             }
-            if notification.kind == "poke" && workspace.connected() {
+            if notification.kind == "poke" && session.connected() {
                 self.push_poke_notice(format!("{} 戳了你一下", notification.nickname));
             }
             let fresh = DateTime::parse_from_rfc3339(&notification.created_at)
@@ -2405,7 +2419,7 @@ impl ResonaApp {
             if !fresh || !self.preferences.notifications_enabled || self.voice.deafened {
                 continue;
             }
-            if !notification_applies(workspace, notification) {
+            if !notification_applies(session, notification) {
                 continue;
             }
             if notification.kind.starts_with("member_") {
@@ -5530,8 +5544,8 @@ impl ResonaApp {
     }
 
     fn render_updates(&self, view: &Entity<Self>) -> gpui_kit::Div {
-        let state = self.update_status["state"].as_str().unwrap_or("idle");
-        let configured = self.update_status["configured"].as_bool().unwrap_or(false);
+        let state = self.update_status.state.as_str();
+        let configured = self.update_status.configured;
         let pending = self
             .pending_actions()
             .any(|p| matches!(p, Pending::Update(_)));
@@ -5540,16 +5554,17 @@ impl ResonaApp {
         let status = if !self.update_notice.is_empty() {
             self.update_notice.clone()
         } else if !configured {
-            self.update_status["unavailableReason"]
-                .as_str()
-                .unwrap_or("更新检查不可用")
-                .into()
+            if self.update_status.unavailable_reason.is_empty() {
+                "更新检查不可用".into()
+            } else {
+                self.update_status.unavailable_reason.clone()
+            }
         } else {
             match state {
                 "checking" => "正在检查更新…".into(),
                 "downloading" => {
-                    let downloaded = self.update_status["downloaded"].as_u64().unwrap_or(0);
-                    let total = self.update_status["total"].as_u64().unwrap_or(0).max(1);
+                    let downloaded = self.update_status.downloaded;
+                    let total = self.update_status.total.max(1);
                     format!(
                         "正在下载更新：{}%（{:.1} / {:.1} MiB）",
                         downloaded * 100 / total,
@@ -5560,16 +5575,14 @@ impl ResonaApp {
                 "ready" => "更新已下载并验证，重启后安装".into(),
                 "installing" => "正在准备重启更新…".into(),
                 "current" => "已是最新正式版本".into(),
-                "available" => format!(
-                    "可用版本：{}",
-                    self.update_status["version"].as_str().unwrap_or("--")
-                ),
+                "available" => format!("可用版本：{}", self.update_status.version),
                 "failed" => format!(
                     "更新失败：{}",
-                    self.update_status["error"]
-                        .as_str()
-                        .filter(|reason| !reason.is_empty())
-                        .unwrap_or("请稍后重试")
+                    if self.update_status.error.is_empty() {
+                        "请稍后重试"
+                    } else {
+                        &self.update_status.error
+                    }
                 ),
                 "cancelled" => "已取消更新任务".into(),
                 _ => "尚未检查更新".into(),
@@ -5597,21 +5610,18 @@ impl ResonaApp {
             button("check-update", "检查更新", "CheckUpdate")
                 .disabled(!configured || busy || self.core.is_none()),
         );
-        if self.update_status["canOpenRelease"]
-            .as_bool()
-            .unwrap_or(false)
-        {
+        if self.update_status.can_open_release {
             controls = controls.child(
                 button("open-update-release", "打开发布页", "GetUpdateRelease")
                     .icon(IconName::ExternalLink)
                     .disabled(busy || self.core.is_none()),
             );
         }
-        if self.update_status["canDownload"].as_bool().unwrap_or(false) {
+        if self.update_status.can_download {
             controls = controls
                 .child(button("download-update", "下载更新", "DownloadUpdate").disabled(busy));
         }
-        if self.update_status["canInstall"].as_bool().unwrap_or(false) {
+        if self.update_status.can_install {
             if self.update_confirm {
                 controls = controls
                     .child(button("install-update", "确认重启", "InstallUpdate").disabled(busy));
@@ -8626,13 +8636,12 @@ fn can_move_user(workspace: &Workspace, target: &UserPlaybackTarget, channel: &s
         })
 }
 
-fn notification_applies(workspace: &Workspace, notification: &crate::model::Notification) -> bool {
+fn notification_applies(session: &Session, notification: &Notification) -> bool {
     match notification.kind.as_str() {
-        "connected" => workspace.connected(),
-        "poke" => workspace.connected(),
+        "connected" | "poke" => session.connected(),
         "disconnected" => true,
         "member_joined" | "member_left" => {
-            workspace.connected() && notification.channel_id == workspace.session.channel_id
+            session.connected() && notification.channel_id == session.channel_id
         }
         _ => false,
     }
@@ -9690,19 +9699,34 @@ mod tests {
             channel_id: "current".into(),
             ..Default::default()
         };
-        assert!(super::notification_applies(&workspace, &notification));
+        assert!(super::notification_applies(
+            &workspace.session,
+            &notification
+        ));
         for kind in ["member_joined", "member_left"] {
             notification.kind = kind.into();
-            assert!(super::notification_applies(&workspace, &notification));
+            assert!(super::notification_applies(
+                &workspace.session,
+                &notification
+            ));
             notification.channel_id = "other".into();
-            assert!(!super::notification_applies(&workspace, &notification));
+            assert!(!super::notification_applies(
+                &workspace.session,
+                &notification
+            ));
             notification.channel_id = "current".into();
         }
         workspace.session.mode = "offline".into();
         notification.kind = "connected".into();
-        assert!(!super::notification_applies(&workspace, &notification));
+        assert!(!super::notification_applies(
+            &workspace.session,
+            &notification
+        ));
         notification.kind = "disconnected".into();
-        assert!(super::notification_applies(&workspace, &notification));
+        assert!(super::notification_applies(
+            &workspace.session,
+            &notification
+        ));
     }
 
     #[test]

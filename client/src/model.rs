@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 pub use crate::config::ServerProfile;
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Session {
     pub can_moderate_members: bool,
@@ -112,7 +112,7 @@ pub struct Message {
     pub error: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Notification {
     pub nickname: String,
@@ -430,6 +430,12 @@ pub struct ProcessorOption {
 
 impl Workspace {
     pub fn connected(&self) -> bool {
-        self.session.mode == "connected"
+        self.session.connected()
+    }
+}
+
+impl Session {
+    pub fn connected(&self) -> bool {
+        self.mode == "connected"
     }
 }

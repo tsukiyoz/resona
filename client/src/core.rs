@@ -25,10 +25,23 @@ pub struct View {
     pub workspace: Arc<model::Workspace>,
     pub voice: model::VoiceState,
     pub microphone_test: model::VoiceState,
-    pub resources: Value,
-    pub update: Value,
-    pub notifications: Value,
+    pub resources: ResourceView,
+    pub update: updates::Status,
+    pub notifications: NotificationView,
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct ResourceView {
+    pub status: resources::Status,
+    pub workspace: Option<Arc<model::Workspace>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationView {
+    pub session: model::Session,
+    pub notifications: Vec<model::Notification>,
+}
+
 pub struct Options {
     #[cfg(test)]
     silent_devices: bool,
@@ -176,9 +189,15 @@ impl Core {
             workspace: Arc::new(projection.workspace.clone()),
             voice: model::VoiceState::default(),
             microphone_test: model::VoiceState::default(),
-            resources: json!({"state":"idle","generation":0,"sessionID":"","error":""}),
-            update: json!(*update_status.borrow()),
-            notifications: json!({}),
+            resources: ResourceView {
+                status: resources::Status {
+                    state: "idle".into(),
+                    ..Default::default()
+                },
+                workspace: None,
+            },
+            update: update_status.borrow().clone(),
+            notifications: NotificationView::default(),
         });
         let cancel = CancellationToken::new();
         let app = Arc::new(App {
@@ -281,8 +300,18 @@ async fn run(
             result=audio.changed()=>{if result.is_err(){break;} app.refresh(false);},
             result=resource.changed()=>{if result.is_err(){break;} let status=resource.borrow_and_update().clone();
                 app.refresh(true);
-                app.publish.send_modify(|v|{if !status.session_id.is_empty()&&(v.workspace.session.id!=status.session_id||!v.workspace.connected()){return;}let mut value=json!(status); if status.state=="ready"&&app.interest.borrow().active{value["workspace"]=json!(*v.workspace);}v.resources=value;}); },
-            result=update.changed()=>{if result.is_err(){break;}app.publish.send_modify(|v|v.update=json!(*update.borrow_and_update()));},
+                app.publish.send_modify(|v| {
+                    if !status.session_id.is_empty()
+                        && (v.workspace.session.id != status.session_id || !v.workspace.connected())
+                    {
+                        return;
+                    }
+                    let workspace = (status.state == "ready" && app.interest.borrow().active)
+                        .then(|| v.workspace.clone());
+                    v.resources = ResourceView { status, workspace };
+                });
+            },
+            result=update.changed()=>{if result.is_err(){break;}app.publish.send_modify(|v|v.update=update.borrow_and_update().clone());},
             Some(packet)=packets.recv()=>{app.audio.push(packet);},
             Some(_)=jobs.join_next(),if !jobs.is_empty()=>{},
         }
@@ -374,13 +403,17 @@ impl App {
             voice.active = false;
         }
         self.publish.send_modify(|v| {
-            if workspace && (present||critical) {
-                local.projection.workspace.revision=local.projection.workspace.revision.wrapping_add(1);
+            if workspace && (present || critical) {
+                local.projection.workspace.revision =
+                    local.projection.workspace.revision.wrapping_add(1);
                 v.workspace = Arc::new(local.projection.workspace.clone());
             }
             v.voice = voice;
             v.microphone_test = monitor;
-            v.notifications=json!({"session":local.projection.workspace.session,"notifications":local.projection.workspace.notifications});
+            v.notifications = NotificationView {
+                session: local.projection.workspace.session.clone(),
+                notifications: local.projection.workspace.notifications.clone(),
+            };
         });
     }
     async fn start_connected(self: &Arc<Self>, generation: u64) {
@@ -1079,7 +1112,7 @@ impl App {
                 .await
                 .map_err(|_| "导出诊断失败")?
             }
-            "GetUpdateStatus" => Ok(self.publish.borrow().update.clone()),
+            "GetUpdateStatus" => Ok(json!(self.publish.borrow().update)),
             "CheckUpdate" => {
                 self.updates.lock().await.start()?;
                 Ok(json!(true))

@@ -5,7 +5,7 @@ use crate::{
     session::{self, Command},
     wire::pb,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::{
     sync::watch,
@@ -33,11 +33,9 @@ impl Default for Interest {
         }
     }
 }
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
     pub generation: u64,
-    #[serde(rename = "sessionID")]
     pub session_id: String,
     pub state: String,
     pub attempt: u32,

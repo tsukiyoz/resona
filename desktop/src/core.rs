@@ -1,8 +1,10 @@
 use anyhow::{Result, anyhow};
 use async_channel::{Receiver, Sender};
 use resona_client::{
-    core::{Core, Options, View},
+    core::{Core, NotificationView, Options, ResourceView, View},
+    model::{VoiceState, Workspace},
     noise::CancellationToken,
+    updates,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -22,13 +24,13 @@ pub enum Incoming {
         id: u64,
         result: Result<Value, String>,
     },
-    Workspace(Value),
-    ResourceSync(Value),
-    Update(Value),
+    Workspace(Arc<Workspace>),
+    ResourceSync(ResourceView),
+    Update(updates::Status),
     UpdateFailed(String),
-    Notifications(Value),
-    Voice(resona_client::model::VoiceState),
-    MicrophoneTest(resona_client::model::VoiceState),
+    Notifications(NotificationView),
+    Voice(VoiceState),
+    MicrophoneTest(VoiceState),
     Exited(String),
 }
 struct Request {
@@ -229,7 +231,14 @@ impl CoreClient {
 fn field_equal(previous: &View, next: &View, field: usize) -> bool {
     match field {
         0 => Arc::ptr_eq(&previous.workspace, &next.workspace),
-        1 => previous.resources == next.resources,
+        1 => {
+            previous.resources.status == next.resources.status
+                && match (&previous.resources.workspace, &next.resources.workspace) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         2 => previous.update == next.update,
         3 => previous.notifications == next.notifications,
         4 => previous.voice == next.voice,
@@ -238,7 +247,7 @@ fn field_equal(previous: &View, next: &View, field: usize) -> bool {
 }
 fn field_event(next: &View, field: usize) -> Incoming {
     match field {
-        0 => Incoming::Workspace(json!(*next.workspace)),
+        0 => Incoming::Workspace(next.workspace.clone()),
         1 => Incoming::ResourceSync(next.resources.clone()),
         2 => Incoming::Update(next.update.clone()),
         3 => Incoming::Notifications(next.notifications.clone()),
@@ -339,34 +348,63 @@ mod tests {
     }
     #[tokio::test]
     async fn presentation_backpressure_delivers_each_field_without_workspace_flooding() {
+        let shared = Arc::new(Workspace {
+            revision: 1,
+            ..Default::default()
+        });
         let initial = View {
-            workspace: Arc::new(Default::default()),
+            workspace: shared.clone(),
             voice: Default::default(),
             microphone_test: Default::default(),
-            resources: Value::Null,
-            update: Value::Null,
-            notifications: Value::Null,
+            resources: ResourceView {
+                status: resona_client::resources::Status {
+                    state: "ready".into(),
+                    ..Default::default()
+                },
+                workspace: Some(shared.clone()),
+            },
+            update: Default::default(),
+            notifications: Default::default(),
         };
         let (state, rx) = tokio::sync::watch::channel(initial);
         let (tx, out) = async_channel::bounded(1);
         let cancel = CancellationToken::new();
         let task = tokio::spawn(publish(rx, tx, cancel.clone()));
-        let mut workspace = 0;
-        let mut voice = false;
-        for step in 1..=8 {
+        let mut fields = Vec::new();
+        for step in 1..=6 {
             let event = tokio::time::timeout(Duration::from_secs(1), out.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            workspace += usize::from(matches!(event, Incoming::Workspace(_)));
-            voice |= matches!(event, Incoming::Voice(_));
+            fields.push(match event {
+                Incoming::Workspace(snapshot) => {
+                    assert!(Arc::ptr_eq(&shared, &snapshot));
+                    "workspace"
+                }
+                Incoming::ResourceSync(resource) => {
+                    assert_eq!(resource.status.state, "ready");
+                    assert!(Arc::ptr_eq(&shared, &resource.workspace.unwrap()));
+                    "resources"
+                }
+                Incoming::Update(_) => "update",
+                Incoming::Notifications(_) => "notifications",
+                Incoming::Voice(_) => "voice",
+                Incoming::MicrophoneTest(_) => "microphone",
+                event => panic!("unexpected presentation event: {event:?}"),
+            });
             state.send_modify(|view| view.voice.operation = step);
-            if voice {
-                break;
-            }
         }
-        assert!(voice);
-        assert_eq!(workspace, 1);
+        assert_eq!(
+            fields,
+            [
+                "workspace",
+                "resources",
+                "update",
+                "notifications",
+                "voice",
+                "microphone"
+            ]
+        );
         cancel.cancel();
         task.await.unwrap();
     }
@@ -378,9 +416,9 @@ mod tests {
             workspace: Arc::new(Default::default()),
             voice: Default::default(),
             microphone_test: Default::default(),
-            resources: Value::Null,
-            update: Value::Null,
-            notifications: Value::Null,
+            resources: Default::default(),
+            update: Default::default(),
+            notifications: Default::default(),
         };
         let (_state, rx) = tokio::sync::watch::channel(view);
         let cancel = CancellationToken::new();

@@ -17,8 +17,8 @@ use tokio::{io::AsyncWriteExt, sync::watch, task::JoinHandle};
 mod installer;
 pub use installer::bootstrap;
 
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Status {
     pub state: String,
     pub version: String,
@@ -680,6 +680,30 @@ fn network_error(error: reqwest::Error) -> String {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn status_reads_the_existing_update_reply_format() {
+        let reply = serde_json::json!({
+            "state": "downloading",
+            "configured": true,
+            "version": "v0.6.1",
+            "downloaded": 1024,
+            "total": 2048,
+            "releaseURL": "https://example.test/releases",
+            "canOpenRelease": true,
+        });
+        let status: Status = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(status.state, "downloading");
+        assert_eq!(status.release_url, "https://example.test/releases");
+        assert!(status.can_open_release);
+        assert!(!status.can_install);
+        assert!(status.error.is_empty());
+        let encoded = serde_json::to_value(status).unwrap();
+        for (key, value) in reply.as_object().unwrap() {
+            assert_eq!(&encoded[key], value);
+        }
+    }
+
     fn signed(payload: &str, key: &SigningKey) -> Vec<u8> {
         format!(
             "{{\"payload\":{},\"signature\":\"{}\"}}",
