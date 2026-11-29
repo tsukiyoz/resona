@@ -1,3 +1,8 @@
+mod chat;
+
+use self::chat::{SubmittedDraft, chat_retry_is_current, composer_height};
+#[cfg(test)]
+use self::chat::{chat_starts_day, message_datetime, same_chat_list_item, update_chat_list};
 use crate::{
     components::{self, speaking_indicator},
     core::{CoreClient, Incoming},
@@ -9,7 +14,7 @@ use crate::{
     theme::{self, Color, color},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use gpui_kit::component::{
     Disableable, Icon, IconName, IconNamed, Selectable,
@@ -17,7 +22,6 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
-    popover::Popover,
     scroll::ScrollableElement,
     tooltip::Tooltip,
 };
@@ -50,7 +54,6 @@ const RED: Color = Color::Danger;
 
 const INCOMING_BATCH: usize = 64;
 const LOADING_NOTICE_DELAY: Duration = Duration::from_millis(300);
-const CHAT_DATE_SEPARATOR_HEIGHT: f32 = 28.;
 
 gpui_kit::actions!(resona, [DismissModal, DismissEmoji, Quit]);
 
@@ -327,14 +330,6 @@ impl LoadingNotice {
 }
 
 #[derive(Clone)]
-struct SubmittedDraft {
-    key: String,
-    text: String,
-    before_ids: HashSet<String>,
-    retry_id: Option<String>,
-}
-
-#[derive(Clone)]
 enum Modal {
     Kick {
         target: UserPlaybackTarget,
@@ -414,22 +409,13 @@ impl PanelDrag {
 }
 
 pub struct ResonaApp {
+    chat: chat::ChatPanel,
     resource_interest: Option<(bool, bool)>,
     resource_generation: u64,
     resource_state: ResourceState,
     resource_error: String,
     loading_notice: LoadingNotice,
-    composer_height: f32,
-    composer_drag: Option<(f32, f32)>,
     panel_drag: Option<PanelDrag>,
-    chat_collapsed: bool,
-    emoji_scope: Option<(String, u32)>,
-    emoji_focus: FocusHandle,
-    chat_unread: bool,
-    chat_follow_bottom: bool,
-    chat_scroll: gpui_kit::ListState,
-    chat_history_error: String,
-    chat_scroll_drag: Option<(String, String, u32, u64)>,
     logos: [Arc<Image>; 2],
     core: Option<CoreClient>,
     workspace: Workspace,
@@ -485,8 +471,6 @@ pub struct ResonaApp {
     last_member_notification: Option<Instant>,
     poke_notices: VecDeque<String>,
     pending: HashMap<u64, PendingRequest>,
-    drafts: HashMap<String, String>,
-    submitted_drafts: HashMap<String, (String, String)>,
     selected_server: String,
     modal: Option<Modal>,
     modal_visible: bool,
@@ -522,7 +506,6 @@ pub struct ResonaApp {
     nickname_input: Entity<InputState>,
     server_password_input: Entity<InputState>,
     password_input: Entity<InputState>,
-    chat_input: Entity<TextareaState>,
     shortcut_input: Entity<InputState>,
     playback_input: Entity<InputState>,
     playback_input_target: Option<UserPlaybackTarget>,
@@ -730,7 +713,7 @@ impl ResonaApp {
             this.sync_resource_interest(window.is_window_active());
             this.sync_loading_notices(window.is_window_active(), cx);
             if !window.is_window_active() {
-                this.composer_drag = None;
+                this.chat.resize_drag = None;
                 this.panel_drag = None;
                 if this.hotkey.is_none() {
                     this.ptt_key_down = false;
@@ -777,22 +760,13 @@ impl ResonaApp {
             async {}
         });
         let mut this = Self {
+            chat: chat::ChatPanel::new(chat_input, cx),
             resource_interest: None,
             resource_generation: 0,
             resource_state: ResourceState::Idle,
             resource_error: String::new(),
             loading_notice: Default::default(),
-            composer_height: 210.,
-            composer_drag: None,
             panel_drag: None,
-            chat_collapsed: false,
-            emoji_scope: None,
-            emoji_focus: cx.focus_handle(),
-            chat_unread: false,
-            chat_follow_bottom: true,
-            chat_scroll: gpui_kit::ListState::new(0, gpui_kit::ListAlignment::Bottom, px(80.)),
-            chat_history_error: String::new(),
-            chat_scroll_drag: None,
             logos: [crate::app_icon::DARK, crate::app_icon::LIGHT]
                 .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Svg, bytes.to_vec()))),
             core: None,
@@ -849,8 +823,6 @@ impl ResonaApp {
             last_member_notification: None,
             poke_notices: VecDeque::new(),
             pending: HashMap::new(),
-            drafts: HashMap::new(),
-            submitted_drafts: HashMap::new(),
             selected_server: String::new(),
             modal: None,
             modal_visible: false,
@@ -886,7 +858,6 @@ impl ResonaApp {
             nickname_input,
             server_password_input,
             password_input,
-            chat_input,
             shortcut_input,
             playback_input,
             playback_input_target: None,
@@ -1095,7 +1066,7 @@ impl ResonaApp {
             }
             Pending::ChatHistory(session, channel, epoch, generation) => {
                 if self.history_scope_matches(&session, &channel, epoch, generation) {
-                    self.chat_history_error = format!("更早消息加载失败：{error}");
+                    self.chat.history_error = format!("更早消息加载失败：{error}");
                 }
             }
             Pending::Update(method) => {
@@ -1246,13 +1217,13 @@ impl ResonaApp {
             Incoming::Workspace(value) => self.apply_workspace(value, window, cx),
             Incoming::Voice(value) => {
                 if self.core.is_some() {
-                    repaint = self.apply_voice(value);
+                    repaint = self.apply_voice_snapshot(value);
                 } else {
                     repaint = false;
                 }
             }
             Incoming::MicrophoneTest(value) => {
-                repaint = self.apply_microphone_test(value, window.is_window_active());
+                repaint = self.apply_microphone_snapshot(value, window.is_window_active());
             }
             Incoming::Exited(error) => {
                 if self.closing {
@@ -1800,7 +1771,7 @@ impl ResonaApp {
         {
             let session = &self.workspace.session;
             if !self.resources_blocked()
-                && !self.chat_collapsed
+                && !self.chat.collapsed
                 && session.chat_state == "loading"
                 && visible_text_channel(&self.workspace, &self.selected_server).is_some()
             {
@@ -1881,43 +1852,7 @@ impl ResonaApp {
                         input.set_value(workspace.session.nickname.clone(), window, cx)
                     });
                 }
-                let changed_channel = workspace.session.id != self.workspace.session.id
-                    || workspace.session.channel_id != self.workspace.session.channel_id
-                    || (workspace.session.mode == "offline"
-                        && self.workspace.session.mode != "offline");
-                let new_message = workspace.messages.last().map(|m| &m.id)
-                    != self.workspace.messages.last().map(|m| &m.id);
-                if changed_channel {
-                    self.emoji_scope = None;
-                    self.chat_unread = false;
-                    self.chat_follow_bottom = true;
-                    self.chat_scroll.reset(workspace.messages.len());
-                    self.chat_history_error.clear();
-                    self.submitted_drafts.clear();
-                } else {
-                    update_chat_list(
-                        &self.chat_scroll,
-                        &self.workspace.messages,
-                        &workspace.messages,
-                        self.chat_follow_bottom,
-                    );
-                    if workspace.session.chat_generation != self.workspace.session.chat_generation {
-                        self.chat_history_error.clear();
-                    }
-                }
-                if !changed_channel
-                    && workspace.session.chat_state == "ready"
-                    && self.workspace.session.chat_state == "loading"
-                    && self.chat_follow_bottom
-                {
-                    self.scroll_chat_to_bottom();
-                } else if new_message && workspace.messages.last().is_some_and(|m| !m.history) {
-                    if !self.chat_collapsed && self.chat_follow_bottom {
-                        self.scroll_chat_to_bottom();
-                    } else {
-                        self.chat_unread = true;
-                    }
-                }
+                self.chat.update_messages(&self.workspace, &workspace);
                 if let Some(Modal::Channel { session, .. }) = &self.modal {
                     if !workspace.connected()
                         || workspace.session.id != *session
@@ -1987,15 +1922,8 @@ impl ResonaApp {
                     self.device_menu = None;
                     self.detail_value = None;
                 }
-                let previous_key = draft_key(&self.workspace);
-                let next_key = draft_key(&workspace);
-                if previous_key != next_key {
-                    self.drafts
-                        .insert(previous_key, self.chat_input.read(cx).value().to_string());
-                    let draft = self.drafts.get(&next_key).cloned().unwrap_or_default();
-                    self.chat_input
-                        .update(cx, |input, cx| input.set_value(draft, window, cx));
-                }
+                self.chat
+                    .switch_draft(&self.workspace, &workspace, window, cx);
                 if self.selected_server != "__preview__"
                     && !workspace
                         .servers
@@ -2036,7 +1964,7 @@ impl ResonaApp {
                 }
                 self.workspace = workspace;
                 if visible_text_channel(&self.workspace, &self.selected_server).is_none() {
-                    self.composer_drag = None;
+                    self.chat.resize_drag = None;
                 }
                 if let Some(selection) = refresh_details {
                     self.select_details(selection, cx);
@@ -2056,20 +1984,7 @@ impl ResonaApp {
 
     fn apply_voice(&mut self, value: Value) -> bool {
         match serde_json::from_value::<VoiceState>(value) {
-            Ok(voice) if voice_state_current(&voice, &self.voice) => {
-                let mut repaint = replace_voice_state(&mut self.voice, voice, false);
-                let voice = &self.voice;
-                if !voice.enabled || voice.muted || voice.activation_mode != "ptt" {
-                    repaint |= self.ptt_pressed;
-                    self.ptt_pressed = false;
-                }
-                if !voice.enabled {
-                    repaint |= self.device_menu.is_some();
-                    self.device_menu = None;
-                }
-                repaint
-            }
-            Ok(_) => false,
+            Ok(voice) => self.apply_voice_snapshot(voice),
             Err(error) => {
                 self.error = format!("核心语音状态格式无效：{error}");
                 true
@@ -2077,19 +1992,40 @@ impl ResonaApp {
         }
     }
 
+    fn apply_voice_snapshot(&mut self, voice: VoiceState) -> bool {
+        if !voice_state_current(&voice, &self.voice) {
+            return false;
+        }
+        let mut repaint = replace_voice_state(&mut self.voice, voice, false);
+        let voice = &self.voice;
+        if !voice.enabled || voice.muted || voice.activation_mode != "ptt" {
+            repaint |= self.ptt_pressed;
+            self.ptt_pressed = false;
+        }
+        if !voice.enabled {
+            repaint |= self.device_menu.is_some();
+            self.device_menu = None;
+        }
+        repaint
+    }
+
     fn apply_microphone_test(&mut self, value: Value, active: bool) -> bool {
         match serde_json::from_value::<VoiceState>(value) {
-            Ok(value) if voice_state_current(&value, &self.microphone_test) => replace_voice_state(
-                &mut self.microphone_test,
-                value,
-                microphone_level_visible(self.modal.as_ref(), active),
-            ),
-            Ok(_) => false,
+            Ok(value) => self.apply_microphone_snapshot(value, active),
             Err(error) => {
                 self.error = format!("无法读取麦克风测试状态：{error}");
                 true
             }
         }
+    }
+
+    fn apply_microphone_snapshot(&mut self, value: VoiceState, active: bool) -> bool {
+        voice_state_current(&value, &self.microphone_test)
+            && replace_voice_state(
+                &mut self.microphone_test,
+                value,
+                microphone_level_visible(self.modal.as_ref(), active),
+            )
     }
 
     pub fn begin_shutdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2282,74 +2218,6 @@ impl ResonaApp {
             json!({"id": id}),
             Pending::Workspace("SelectChannel"),
         );
-    }
-
-    fn register_submitted_draft(&mut self, value: &Value, submitted: SubmittedDraft) {
-        let Ok(workspace) = serde_json::from_value::<Workspace>(value.clone()) else {
-            return;
-        };
-        let message = submitted
-            .retry_id
-            .as_ref()
-            .and_then(|id| workspace.messages.iter().find(|message| message.id == *id))
-            .or_else(|| {
-                workspace
-                    .messages
-                    .iter()
-                    .find(|message| message.id == workspace.session.sending_message_id)
-            })
-            .or_else(|| {
-                workspace.messages.iter().find(|message| {
-                    !submitted.before_ids.contains(&message.id)
-                        && (workspace.session.mode == "preview"
-                            || message.author_id == workspace.session.self_id
-                            || message.author_id == workspace.session.identity_uid)
-                        && message.channel_id == workspace.session.channel_id
-                        && message.text == submitted.text
-                })
-            });
-        if let Some(message) = message {
-            self.submitted_drafts.insert(
-                message.id.clone(),
-                (submitted.key.clone(), submitted.text.clone()),
-            );
-        }
-    }
-
-    fn reconcile_submitted_drafts(
-        &mut self,
-        workspace: &Workspace,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_key = draft_key(workspace);
-        let submitted = self
-            .submitted_drafts
-            .iter()
-            .map(|(id, draft)| (id.clone(), draft.clone()))
-            .collect::<Vec<_>>();
-        for (id, (key, text)) in submitted {
-            let Some(message) = workspace.messages.iter().find(|message| message.id == id) else {
-                continue;
-            };
-            match message.status.as_str() {
-                "sent" => {
-                    if self.drafts.get(&key).is_some_and(|draft| draft == &text) {
-                        self.drafts.remove(&key);
-                    }
-                    if current_key == key && self.chat_input.read(cx).value().as_ref() == text {
-                        self.chat_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                    }
-                    self.submitted_drafts.remove(&id);
-                }
-                "failed" | "unconfirmed" => {
-                    self.drafts.entry(key).or_insert(text);
-                    self.submitted_drafts.remove(&id);
-                }
-                _ => {}
-            }
-        }
     }
 
     fn selected_profile(&self) -> Option<&ServerProfile> {
@@ -3289,116 +3157,6 @@ impl ResonaApp {
         cx.notify();
     }
 
-    fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.resources_blocked()
-            || matches!(
-                self.workspace.session.chat_state.as_str(),
-                "loading" | "failed"
-            )
-            || visible_text_channel(&self.workspace, &self.selected_server).is_none()
-            || !self.workspace.session.switching_channel_id.is_empty()
-            || !self.workspace.session.sending_message_id.is_empty()
-        {
-            return;
-        }
-        if self
-            .pending_actions()
-            .any(|p| matches!(p, Pending::Send(_)))
-        {
-            return;
-        }
-        let text = self.chat_input.read(cx).value().to_string();
-        if text.trim().is_empty() {
-            return;
-        }
-        if self.workspace.connected()
-            && let Some(message) = self.workspace.messages.iter().find(|message| {
-                message.status == "unconfirmed"
-                    && (message.author_id == self.workspace.session.self_id
-                        || message.author_id == self.workspace.session.identity_uid)
-                    && message.channel_id == self.workspace.session.channel_id
-                    && message.text == text
-            })
-        {
-            self.modal = Some(Modal::Duplicate {
-                message_id: message.id.clone(),
-            });
-            cx.notify();
-            return;
-        }
-        let submitted = SubmittedDraft {
-            key: draft_key(&self.workspace),
-            text: text.clone(),
-            before_ids: self
-                .workspace
-                .messages
-                .iter()
-                .map(|message| message.id.clone())
-                .collect(),
-            retry_id: None,
-        };
-        if self.workspace.session.mode == "preview" {
-            self.request(
-                "SendMessage",
-                json!({"text": text}),
-                Pending::Send(submitted),
-            );
-        } else {
-            self.request(
-                "SendChannelMessage",
-                json!({
-                    "sessionID": self.workspace.session.id,
-                    "channelID": self.workspace.session.channel_id,
-                    "text": text,
-                }),
-                Pending::Send(submitted),
-            );
-        }
-        self.chat_input
-            .update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
-    }
-
-    fn retry_message(&mut self, message_id: String, allow_duplicate: bool, cx: &mut Context<Self>) {
-        if self.resources_blocked() {
-            return;
-        }
-        let Some(message) = self
-            .workspace
-            .messages
-            .iter()
-            .find(|message| message.id == message_id)
-            .cloned()
-        else {
-            self.error = "待重试消息已不存在".into();
-            cx.notify();
-            return;
-        };
-        if message.status == "unconfirmed" && !allow_duplicate {
-            self.modal = Some(Modal::Duplicate { message_id });
-            cx.notify();
-            return;
-        }
-        let submitted = SubmittedDraft {
-            key: draft_key(&self.workspace),
-            text: message.text,
-            before_ids: self
-                .workspace
-                .messages
-                .iter()
-                .map(|message| message.id.clone())
-                .collect(),
-            retry_id: Some(message_id.clone()),
-        };
-        self.modal = None;
-        self.request(
-            "RetryMessage",
-            json!({"id": message_id, "allowDuplicate": allow_duplicate}),
-            Pending::Send(submitted),
-        );
-        cx.notify();
-    }
-
     fn configure_voice(&mut self, change: impl FnOnce(&mut VoiceState), cx: &mut Context<Self>) {
         let mut next = self
             .queued_voice
@@ -3923,7 +3681,7 @@ impl ResonaApp {
                         SidePanel::Servers => this.navigation_width(),
                         SidePanel::Details => this.details_width(),
                     };
-                    this.composer_drag = None;
+                    this.chat.resize_drag = None;
                     this.panel_drag = Some(PanelDrag {
                         panel,
                         start_x: f32::from(event.position.x),
@@ -4999,680 +4757,6 @@ impl ResonaApp {
                     .child(empty_space),
             )
             .overflow_y_scrollbar()
-            .into_any_element()
-    }
-
-    fn chat_input_available(&self) -> bool {
-        (self.workspace.session.mode == "preview" || self.workspace.connected())
-            && !self.resources_blocked()
-            && self.workspace.session.switching_channel_id.is_empty()
-            && self.workspace.session.sending_message_id.is_empty()
-            && !matches!(
-                self.workspace.session.chat_state.as_str(),
-                "loading" | "failed"
-            )
-            && !self
-                .pending_actions()
-                .any(|p| matches!(p, Pending::Send(_)))
-    }
-
-    fn emoji_context(&self) -> Option<(String, u32)> {
-        (!self.closing
-            && self.modal.is_none()
-            && !self.chat_collapsed
-            && self.chat_input_available()
-            && visible_text_channel(&self.workspace, &self.selected_server).is_some())
-        .then(|| {
-            (
-                format!(
-                    "{}\0{}",
-                    self.workspace.session.id,
-                    draft_key(&self.workspace)
-                ),
-                self.workspace.session.chat_epoch,
-            )
-        })
-    }
-
-    fn render_emoji_picker(&self, view: &Entity<Self>) -> AnyElement {
-        let owner = view.clone();
-        let keyboard_owner = view.clone();
-        let content_owner = view.clone();
-        let content_focus = self.emoji_focus.clone();
-        Popover::new("chat-emoji-picker")
-            .anchor(gpui_kit::Anchor::BottomRight)
-            .track_focus(&self.emoji_focus)
-            .open(self.emoji_scope.is_some())
-            .on_open_change(move |open, window, cx| {
-                owner.update(cx, |this, cx| {
-                    let composing = this.chat_input.update(cx, |input, cx| {
-                        input.marked_text_range(window, cx).is_some()
-                    });
-                    this.emoji_scope = if *open && !composing {
-                        this.emoji_context()
-                    } else {
-                        None
-                    };
-                    cx.notify();
-                });
-            })
-            .trigger(
-                Button::new("choose-emoji")
-                    .icon(VoiceIcon::Smile)
-                    .text()
-                    .size(px(28.))
-                    .tooltip("表情")
-                    .disabled(!self.chat_input_available())
-                    .on_click(move |event, window, cx| {
-                        if matches!(event, gpui_kit::ClickEvent::Keyboard(_)) {
-                            keyboard_owner.update(cx, |this, cx| {
-                                let composing = this.chat_input.update(cx, |input, cx| {
-                                    input.marked_text_range(window, cx).is_some()
-                                });
-                                if !composing {
-                                    this.emoji_scope = this.emoji_context();
-                                    if this.emoji_scope.is_some() {
-                                        this.emoji_focus.focus(window, cx);
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }),
-            )
-            .content(move |_, _, cx| {
-                let scope = content_owner.read(cx).emoji_scope.clone();
-                let groups: &[(&str, &[&str])] = &[
-                    (
-                        "表情",
-                        &[
-                            "😀", "😄", "😁", "😂", "🤣", "😊", "🥰", "😎", "🤔", "🫡", "😅", "😭",
-                            "🥺", "😤", "😱", "😴", "🤯", "🥳", "🤩", "😏", "🙃", "😇", "🤐", "🤗",
-                        ],
-                    ),
-                    (
-                        "手势",
-                        &[
-                            "👍", "👎", "👏", "🙌", "🤝", "🙏", "💪", "✌️", "👋", "👌", "🤞", "🤟",
-                            "🫶", "👀", "💯", "❤️",
-                        ],
-                    ),
-                    (
-                        "游戏与日常",
-                        &[
-                            "🎮", "🎯", "🏆", "🥇", "🔥", "⚡", "💥", "✨", "✅", "❌", "❓", "💤",
-                            "🎉", "🎵", "🎧", "🎤", "🚀", "🍻", "☕", "🍕", "🐱", "🐶", "🌙", "☀️",
-                        ],
-                    ),
-                ];
-                let escape_owner = content_owner.clone();
-                let contents = div().w(px(252.)).flex().flex_col().gap_3().children(
-                    groups.iter().enumerate().map(|(group, (name, emojis))| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_xs().text_color(color(MUTED)).child(*name))
-                            .children(emojis.chunks(8).enumerate().map(|(row, emojis)| {
-                                div().flex().gap_1().children(emojis.iter().enumerate().map(
-                                    |(col, emoji)| {
-                                        let emoji = *emoji;
-                                        let owner = content_owner.clone();
-                                        let scope = scope.clone();
-                                        Button::new(("emoji", group * 32 + row * 8 + col))
-                                            .label(emoji)
-                                            .ghost()
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .p_0()
-                                            .text_size(px(20.))
-                                            .on_click(move |_, window, cx| {
-                                                owner.update(cx, |this, cx| {
-                                                    if scope.is_some()
-                                                        && scope == this.emoji_scope
-                                                        && scope == this.emoji_context()
-                                                    {
-                                                        this.chat_input.update(cx, |input, cx| {
-                                                            if input
-                                                                .marked_text_range(window, cx)
-                                                                .is_none()
-                                                            {
-                                                                input.replace(emoji, window, cx);
-                                                                input.focus(window, cx);
-                                                            }
-                                                        });
-                                                    }
-                                                    this.emoji_scope = None;
-                                                    cx.notify();
-                                                });
-                                            })
-                                    },
-                                ))
-                            }))
-                    }),
-                );
-                div()
-                    .id("emoji-scroll")
-                    .key_context("ResonaEmoji")
-                    .track_focus(&content_focus)
-                    .on_action(move |_: &DismissEmoji, window, cx| {
-                        escape_owner.update(cx, |this, cx| {
-                            if this.emoji_scope.is_some()
-                                && this.emoji_scope == this.emoji_context()
-                            {
-                                this.chat_input
-                                    .update(cx, |input, cx| input.focus(window, cx));
-                            }
-                            this.emoji_scope = None;
-                            cx.notify();
-                        });
-                        cx.stop_propagation();
-                    })
-                    .w(px(252.))
-                    .max_h(px(280.))
-                    .overflow_y_scrollbar()
-                    .child(contents)
-            })
-            .into_any_element()
-    }
-
-    fn history_scope_matches(
-        &self,
-        session: &str,
-        channel: &str,
-        epoch: u32,
-        generation: u64,
-    ) -> bool {
-        self.workspace.connected()
-            && self.workspace.session.id == session
-            && self.workspace.session.channel_id == channel
-            && self.workspace.session.chat_epoch == epoch
-            && self.workspace.session.chat_generation == generation
-    }
-    fn scroll_chat_to_bottom(&self) {
-        self.chat_scroll.scroll_to(gpui_kit::ListOffset {
-            item_ix: self.chat_scroll.item_count(),
-            offset_in_item: px(0.),
-        });
-    }
-    fn chat_history_context(&self) -> Option<(String, String, u32, u64)> {
-        (!self.closing
-            && self.modal.is_none()
-            && self.device_menu.is_none()
-            && !self.chat_collapsed
-            && !self.resources_blocked()
-            && self.workspace.connected()
-            && self.workspace.session.switching_channel_id.is_empty()
-            && visible_text_channel(&self.workspace, &self.selected_server).is_some())
-        .then(|| {
-            let session = &self.workspace.session;
-            (
-                session.id.clone(),
-                session.channel_id.clone(),
-                session.chat_epoch,
-                session.chat_generation,
-            )
-        })
-    }
-    fn load_chat_history(&mut self, cx: &mut Context<Self>) {
-        let session = &self.workspace.session;
-        if self.chat_history_context().is_none()
-            || session.chat_state != "ready"
-            || !session.chat_has_more
-            || session.chat_before == 0
-            || session.chat_history_limited
-            || self.pending_actions().any(|p| {
-                matches!(p, Pending::ChatHistory(id,ch,epoch,generation)
-                if self.history_scope_matches(id,ch,*epoch,*generation))
-            })
-        {
-            return;
-        }
-        let pending = Pending::ChatHistory(
-            session.id.clone(),
-            session.channel_id.clone(),
-            session.chat_epoch,
-            session.chat_generation,
-        );
-        let params = json!({"sessionID": session.id, "channelID": session.channel_id, "epoch": session.chat_epoch,
-            "generation": session.chat_generation, "before": session.chat_before});
-        self.chat_history_error.clear();
-        self.chat_follow_bottom = false;
-        self.request("LoadChannelHistory", params, pending);
-        cx.notify();
-    }
-    fn render_chat(&self, channel: &crate::model::Channel, view: &Entity<Self>) -> AnyElement {
-        let can_send = self.chat_input_available();
-        let toggle = view.clone();
-        let latest = view.clone();
-        let send = view.clone();
-        let drag = view.clone();
-        let scrolled = view.downgrade();
-        let history = view.clone();
-        let items = view.clone();
-        let history_pending = self.pending_actions().any(|p| {
-            matches!(p, Pending::ChatHistory(id,ch,epoch,generation)
-            if self.history_scope_matches(id,ch,*epoch,*generation))
-        });
-        let scroll_scope = self.chat_history_context();
-        self.chat_scroll.set_scroll_handler(move |_, window, _| {
-            let view = scrolled.clone();
-            let scope = scroll_scope.clone();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    if scope.is_none() || this.chat_history_context() != scope {
-                        return;
-                    }
-                    this.chat_follow_bottom =
-                        f32::from(this.chat_scroll.max_offset_for_scrollbar().y)
-                            + f32::from(this.chat_scroll.scroll_px_offset_for_scrollbar().y)
-                            <= 4.;
-                    if this.chat_follow_bottom && this.chat_unread {
-                        this.chat_unread = false;
-                        cx.notify();
-                    }
-                    if this.chat_scroll.logical_scroll_top().item_ix <= 1
-                        && this.chat_history_error.is_empty()
-                    {
-                        this.load_chat_history(cx);
-                    }
-                });
-            });
-        });
-        let retry_chat = view.clone();
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .bg(color(BG))
-            .flex()
-            .flex_col()
-            .h(px(if self.chat_collapsed {
-                36.
-            } else {
-                self.composer_height
-            }))
-            .child(
-                div()
-                    .id("text-panel-resize")
-                    .h(px(5.))
-                    .w_full()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(color(LINE))
-                    .cursor_row_resize()
-                    .hover(|s| s.bg(color(Color::HoverOverlay)))
-                    .on_mouse_down(gpui_kit::MouseButton::Left, move |event, _, cx| {
-                        drag.update(cx, |this, cx| {
-                            this.chat_collapsed = false;
-                            this.composer_drag =
-                                Some((f32::from(event.position.y), this.composer_height));
-                            cx.notify();
-                        });
-                        cx.stop_propagation();
-                    }),
-            )
-            .child(
-                div()
-                    .h(px(30.))
-                    .px_3()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("toggle-channel-text")
-                            .icon(if self.chat_collapsed {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .ghost()
-                            .tooltip(if self.chat_collapsed {
-                                "展开频道文字"
-                            } else {
-                                "收起频道文字"
-                            })
-                            .on_click(move |_, _, cx| {
-                                toggle.update(cx, |this, cx| {
-                                    this.chat_collapsed = !this.chat_collapsed;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(color(MUTED))
-                            .child(format!("频道文字 · {}", channel.name)),
-                    )
-                    .when(self.chat_unread, |header| {
-                        header.child(
-                            Button::new("latest-channel-text")
-                                .label("新消息")
-                                .icon(IconName::ArrowDown)
-                                .ghost()
-                                .on_click(move |_, _, cx| {
-                                    latest.update(cx, |this, cx| {
-                                        this.chat_collapsed = false;
-                                        this.chat_unread = false;
-                                        this.chat_follow_bottom = true;
-                                        this.scroll_chat_to_bottom();
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    }),
-            )
-            .when(!self.chat_collapsed, |panel| {
-                panel
-                    .child(
-                        div()
-                            .id("channel-transcript")
-                            .flex_1()
-                            .min_h_0()
-                            .px_3()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .relative()
-                            .when(self.workspace.session.chat_state == "ready", |panel| panel.child(
-                                div().h(px(28.)).flex_shrink_0().flex().items_center().gap_2().overflow_hidden().text_xs().text_color(color(MUTED))
-                                    .when(history_pending, |row| row.child("正在加载更早消息…"))
-                                    .when(!history_pending && self.workspace.session.chat_history_limited, |row| row.child("已达本地浏览上限，重新进入频道可查看最新消息"))
-                                    .when(!history_pending && !self.workspace.session.chat_history_limited && !self.chat_history_error.is_empty(), |row|
-                                        row.child(div().flex_1().min_w_0().truncate().child(self.chat_history_error.clone())).child(Button::new("retry-chat-history").label("重试").ghost().h(px(22.)).text_xs()
-                                            .on_click({ let history=history.clone(); move |_,_,cx| history.update(cx,|this,cx|this.load_chat_history(cx)) })))
-                                    .when(!history_pending && !self.workspace.session.chat_history_limited && self.chat_history_error.is_empty() && self.workspace.session.chat_has_more, |row|
-                                        row.child(Button::new("load-chat-history").label("加载更早消息").ghost().h(px(22.)).text_xs()
-                                            .on_click(move |_,_,cx| history.update(cx,|this,cx|this.load_chat_history(cx)))))
-                            ))
-                            .when(self.workspace.session.chat_state == "loading"
-                                && self.loading_notice.visible(Instant::now()), |list| {
-                                list.child(
-                                    div()
-                                        .py_2()
-                                        .text_xs()
-                                        .text_color(color(MUTED))
-                                        .child("正在加载频道消息…"),
-                                )
-                            })
-                            .when(self.workspace.session.chat_state == "failed", |list| {
-                                list.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .py_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(color(RED))
-                                                .child("频道消息加载失败"),
-                                        )
-                                        .child(
-                                            Button::new("retry-channel-chat")
-                                                .label("重试")
-                                                .on_click(move |_, _, cx| {
-                                                    retry_chat.update(cx, |this, cx| {
-                                                        if this.workspace.session.chat_state != "failed"
-                                                            || !this.workspace.connected()
-                                                        {
-                                                            return;
-                                                        }
-                                                        let session = this.workspace.session.id.clone();
-                                                        let channel = this.workspace.session.channel_id.clone();
-                                                        let epoch = this.workspace.session.chat_epoch;
-                                                        this.workspace.session.chat_state = "loading".into();
-                                                        this.pending.retain(|_, pending| !matches!(pending.action, Pending::ChatRetry(..)));
-                                                        this.request(
-                                                            "RetryChannelChat",
-                                                            json!({"sessionID": session, "channelID": channel}),
-                                                            Pending::ChatRetry(session, channel, epoch),
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        ),
-                                )
-                            })
-                            .when(self.workspace.messages.is_empty()
-                                && !matches!(self.workspace.session.chat_state.as_str(), "loading" | "failed"), |list| {
-                                list.child(
-                                    div()
-                                        .py_2()
-                                        .text_xs()
-                                        .text_color(color(MUTED))
-                                        .child("暂无频道消息"),
-                                )
-                            })
-                            .child(
-                                div().flex_1().min_h_0().relative().child(
-                                gpui_kit::list(self.chat_scroll.clone(), move |index, _, cx| {
-                                        let this = items.read(cx);
-                                        let Some(message) = this.workspace.messages.get(index) else { return div().into_any_element(); };
-                                        let view = items.clone();
-                                        let retry = view.clone();
-                                        let retry_id = message.id.clone();
-                                        let copy_text = message.text.clone();
-                                        let local_time = message_datetime(&message.created_at, &Local);
-                                        let row = div()
-                                            .hover(|s| s.bg(color(Color::HighlightOverlay)))
-                                            .context_menu(move |menu, _, _| {
-                                                let text = copy_text.clone();
-                                                menu.item(
-                                                    PopupMenuItem::new("复制")
-                                                        .icon(IconName::Copy)
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                gpui_kit::ClipboardItem::new_string(text.clone()),
-                                                            );
-                                                        }),
-                                                )
-                                            })
-                                            .py_1()
-                                            .px_1()
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_start()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .w(rems(52. / 14.))
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .text_xs()
-                                                    .text_color(color(MUTED))
-                                                    .child(local_time.map(|time| time.format("%H:%M:%S").to_string())
-                                                        .unwrap_or_else(|| "时间未知".into())),
-                                            )
-                                            .child(
-                                                div()
-                                                    .max_w(rems(100. / 14.))
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .items_start()
-                                                    .text_xs()
-                                                    .text_color(color(
-                                                        if message.author_id
-                                                            == this.workspace.session.self_id
-                                                            || message.author_id == this.workspace.session.identity_uid
-                                                        {
-                                                            MINT
-                                                        } else {
-                                                            ICE
-                                                        },
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .child(message.author.clone()),
-                                                    )
-                                                    .child(div().flex_shrink_0().child(":")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_sm()
-                                                    .text_color(color(TEXT))
-                                                    .child(message.text.clone())
-                                                    .when(!message.error.is_empty(), |body| {
-                                                        body.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(color(RED))
-                                                                .child(message.error.clone()),
-                                                        )
-                                                    })
-                                                    .when(
-                                                        matches!(
-                                                            message.status.as_str(),
-                                                            "sending" | "failed" | "unconfirmed"
-                                                        ),
-                                                        |body| {
-                                                            body.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(color(
-                                                                        message_status_color(
-                                                                            &message.status,
-                                                                        ),
-                                                                    ))
-                                                                    .child(message_status_label(
-                                                                        &message.status,
-                                                                    )),
-                                                            )
-                                                        },
-                                                    ),
-                                            )
-                                            .children(
-                                                message
-                                                    .text
-                                                    .split_whitespace()
-                                                    .filter(|word| {
-                                                        word.starts_with("https://")
-                                                            || word.starts_with("http://")
-                                                    })
-                                                    .take(8)
-                                                    .enumerate()
-                                                    .map(|(i, url)| {
-                                                        let url = url.to_owned();
-                                                        Button::new(SharedString::from(format!(
-                                                            "link-{}-{i}",
-                                                            message.id
-                                                        )))
-                                                        .icon(IconName::ExternalLink)
-                                                        .ghost()
-                                                        .tooltip(url.clone())
-                                                        .on_click(move |_, _, cx| cx.open_url(&url))
-                                                    }),
-                                            )
-                                            .when(
-                                                matches!(
-                                                    message.status.as_str(),
-                                                    "failed" | "unconfirmed"
-                                                ),
-                                                |row| {
-                                                    row.child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "retry-{}",
-                                                            message.id
-                                                        )))
-                                                        .icon(IconName::Undo2)
-                                                        .ghost()
-                                                        .tooltip("重试发送")
-                                                        .on_click(move |_, _, cx| {
-                                                            retry.update(cx, |this, cx| {
-                                                                this.retry_message(
-                                                                    retry_id.clone(),
-                                                                    false,
-                                                                    cx,
-                                                                )
-                                                            });
-                                                        }),
-                                                    )
-                                                },
-                                            );
-                                        div()
-                                            .id(SharedString::from(format!("text-{}", message.id)))
-                                            .pr(px(20.))
-                                            .when(chat_starts_day(&this.workspace.messages, index, &Local), |item| {
-                                                item.child(
-                                                    div()
-                                                        .h(px(CHAT_DATE_SEPARATOR_HEIGHT))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .gap_2()
-                                                        .text_xs()
-                                                        .text_color(color(MUTED))
-                                                        .child(div().w(px(32.)).h(px(1.)).bg(color(LINE)))
-                                                        .child(local_time.map(|time| time.format("%Y-%m-%d").to_string())
-                                                            .unwrap_or_else(|| "日期未知".into()))
-                                                        .child(div().w(px(32.)).h(px(1.)).bg(color(LINE))),
-                                                )
-                                            })
-                                            .child(row)
-                                            .into_any_element()
-                                    }).size_full()
-                                ).vertical_scrollbar(&self.chat_scroll),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .mx_3()
-                            .my_2()
-                            .min_w_0()
-                            .h(px(64.))
-                            .flex_shrink_0()
-                            .relative()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(color(LINE))
-                            .bg(color(Color::SubtleOverlay))
-                            .child(
-                                Textarea::new(&self.chat_input)
-                                    .appearance(false)
-                                    .w_full()
-                                    .h_full()
-                                    .pr(px(80.))
-                                    .disabled(!can_send),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(5.))
-                                    .bottom(px(5.))
-                                    .occlude()
-                                    .flex()
-                                    .gap_1()
-                                    .child(self.render_emoji_picker(view))
-                                    .child(div()
-                                    .size(px(28.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(color(Color::Transparent))
-                                    .hover(|s| s.border_color(color(Color::ControlBorder)))
-                                    .child(
-                                        Button::new("send-message")
-                                            .icon(IconName::ArrowUp)
-                                            .text()
-                                            .size_full()
-                                            .tooltip("发送消息")
-                                            .disabled(!can_send)
-                                            .on_click(move |_, window, cx| {
-                                                send.update(cx, |this, cx| {
-                                                    this.send_message(window, cx)
-                                                });
-                                            }),
-                                    )),
-                            ),
-                    )
-            })
             .into_any_element()
     }
 
@@ -9149,8 +8233,8 @@ impl Render for ResonaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.closing || self.modal.is_some() || !window.is_window_active() {
             self.panel_drag = None;
-            self.composer_drag = None;
-            self.chat_scroll_drag = None;
+            self.chat.resize_drag = None;
+            self.chat.scroll_drag = None;
         }
         if self.modal.is_some() && !self.modal_visible {
             let view = cx.entity().downgrade();
@@ -9166,8 +8250,8 @@ impl Render for ResonaApp {
             });
         }
         self.modal_visible = self.modal.is_some();
-        if self.emoji_scope.is_some() && self.emoji_scope != self.emoji_context() {
-            self.emoji_scope = None;
+        if self.chat.emoji_scope.is_some() && self.chat.emoji_scope != self.emoji_context() {
+            self.chat.emoji_scope = None;
         }
         if frame_trace() {
             eprintln!("RESONA_TRACE frame");
@@ -9204,10 +8288,8 @@ impl Render for ResonaApp {
         }
         self.sync_resource_interest(window.is_window_active());
         self.sync_loading_notices(window.is_window_active(), cx);
-        self.composer_height = composer_height(
-            self.composer_height,
-            f32::from(window.viewport_size().height),
-        );
+        self.chat.height =
+            composer_height(self.chat.height, f32::from(window.viewport_size().height));
         let selected = match &self.detail_selection {
             Some(DetailSelection::User(id)) if self.workspace.connected() => self
                 .workspace
@@ -9278,15 +8360,15 @@ impl Render for ResonaApp {
                         }
                         return;
                     }
-                    if let Some((start_y, start_height)) = this.composer_drag {
+                    if let Some((start_y, start_height)) = this.chat.resize_drag {
                         if event.pressed_button != Some(gpui_kit::MouseButton::Left)
                             || visible_text_channel(&this.workspace, &this.selected_server)
                                 .is_none()
                         {
-                            this.composer_drag = None;
+                            this.chat.resize_drag = None;
                             return;
                         }
-                        this.composer_height = composer_height(
+                        this.chat.height = composer_height(
                             start_height + start_y - f32::from(event.position.y),
                             f32::from(window.viewport_size().height),
                         );
@@ -9301,17 +8383,18 @@ impl Render for ResonaApp {
                         return;
                     }
                     this.finish_panel_drag(cx);
-                    this.composer_drag = None;
-                    this.chat_follow_bottom =
-                        f32::from(this.chat_scroll.max_offset_for_scrollbar().y)
-                            + f32::from(this.chat_scroll.scroll_px_offset_for_scrollbar().y)
+                    this.chat.resize_drag = None;
+                    this.chat.follow_bottom =
+                        f32::from(this.chat.scroll.max_offset_for_scrollbar().y)
+                            + f32::from(this.chat.scroll.scroll_px_offset_for_scrollbar().y)
                             <= 4.;
                     if this
-                        .chat_scroll_drag
+                        .chat
+                        .scroll_drag
                         .take()
                         .is_some_and(|scope| this.chat_history_context().as_ref() == Some(&scope))
-                        && this.chat_scroll.logical_scroll_top().item_ix <= 1
-                        && this.chat_history_error.is_empty()
+                        && this.chat.scroll.logical_scroll_top().item_ix <= 1
+                        && this.chat.history_error.is_empty()
                     {
                         this.load_chat_history(cx);
                     }
@@ -9321,8 +8404,8 @@ impl Render for ResonaApp {
                 if this.modal.is_some() {
                     return;
                 }
-                let bounds = this.chat_scroll.viewport_bounds();
-                this.chat_scroll_drag = (event.button == gpui_kit::MouseButton::Left
+                let bounds = this.chat.scroll.viewport_bounds();
+                this.chat.scroll_drag = (event.button == gpui_kit::MouseButton::Left
                     && bounds.contains(&event.position)
                     && event.position.x >= bounds.right() - px(14.))
                 .then(|| this.chat_history_context())
@@ -9335,13 +8418,14 @@ impl Render for ResonaApp {
                         return;
                     }
                     this.finish_panel_drag(cx);
-                    this.composer_drag = None;
+                    this.chat.resize_drag = None;
                     if this
-                        .chat_scroll_drag
+                        .chat
+                        .scroll_drag
                         .take()
                         .is_some_and(|scope| this.chat_history_context().as_ref() == Some(&scope))
-                        && this.chat_scroll.logical_scroll_top().item_ix <= 1
-                        && this.chat_history_error.is_empty()
+                        && this.chat.scroll.logical_scroll_top().item_ix <= 1
+                        && this.chat.history_error.is_empty()
                     {
                         this.load_chat_history(cx);
                     }
@@ -9355,7 +8439,7 @@ impl Render for ResonaApp {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && this.composer_drag.take().is_some() {
+                if event.keystroke.key == "escape" && this.chat.resize_drag.take().is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -9563,72 +8647,6 @@ fn notification_applies(workspace: &Workspace, notification: &crate::model::Noti
         }
         _ => false,
     }
-}
-
-fn update_chat_list(
-    list: &gpui_kit::ListState,
-    old: &[crate::model::Message],
-    new: &[crate::model::Message],
-    follow_bottom: bool,
-) {
-    let top = list.logical_scroll_top();
-    let anchor = old.get(top.item_ix).map(|m| &m.id);
-    let prefix = (0..old.len().min(new.len()))
-        .take_while(|index| same_chat_list_item(old, *index, new, *index))
-        .count();
-    let suffix = (0..(old.len() - prefix).min(new.len() - prefix))
-        .take_while(|offset| {
-            same_chat_list_item(old, old.len() - 1 - offset, new, new.len() - 1 - offset)
-        })
-        .count();
-    if prefix != old.len() || prefix != new.len() {
-        list.splice(prefix..old.len() - suffix, new.len() - prefix - suffix);
-        if !follow_bottom
-            && let Some(index) = anchor.and_then(|id| new.iter().position(|m| &m.id == id))
-        {
-            // A prepended page can move the date heading off the visible message.
-            let heading_delta = i32::from(chat_starts_day(new, index, &Local))
-                - i32::from(chat_starts_day(old, top.item_ix, &Local));
-            list.scroll_to(gpui_kit::ListOffset {
-                item_ix: index,
-                offset_in_item: (top.offset_in_item
-                    + px(heading_delta as f32 * CHAT_DATE_SEPARATOR_HEIGHT))
-                .max(px(0.)),
-            });
-        }
-    }
-}
-
-fn same_chat_list_item(
-    old: &[crate::model::Message],
-    old_index: usize,
-    new: &[crate::model::Message],
-    new_index: usize,
-) -> bool {
-    if !same_chat_row(&old[old_index], &new[new_index]) {
-        return false;
-    }
-    let old_previous = old_index.checked_sub(1).map(|index| &old[index].created_at);
-    let new_previous = new_index.checked_sub(1).map(|index| &new[index].created_at);
-    old_previous == new_previous
-        || chat_starts_day(old, old_index, &Local) == chat_starts_day(new, new_index, &Local)
-}
-
-fn same_chat_row(a: &crate::model::Message, b: &crate::model::Message) -> bool {
-    a.id == b.id
-        && a.text == b.text
-        && a.author == b.author
-        && a.created_at == b.created_at
-        && a.status == b.status
-        && a.error == b.error
-}
-
-fn chat_retry_is_current(workspace: &Workspace, session: &str, channel: &str, epoch: u32) -> bool {
-    workspace.connected()
-        && workspace.session.id == session
-        && workspace.session.channel_id == channel
-        && workspace.session.chat_epoch == epoch
-        && workspace.session.chat_state == "loading"
 }
 
 fn resource_session_matches(workspace: &Workspace, session: &str) -> bool {
@@ -9866,10 +8884,6 @@ fn ptt_can_send(workspace: &Workspace, voice: &VoiceState, closing: bool) -> boo
         && voice.activation_mode == "ptt"
 }
 
-fn composer_height(requested: f32, viewport_height: f32) -> f32 {
-    requested.clamp(160., (viewport_height * 0.55).clamp(160., 480.))
-}
-
 fn apply_preferences(preferences: &Preferences, voice: &mut VoiceState) {
     voice.auto_unmute_on_connect = preferences.auto_unmute_on_connect;
     voice.volume = preferences.playback_volume.min(794);
@@ -10040,40 +9054,6 @@ fn user_is_speaking(
                 .iter()
                 .any(|client_id| client_id == &user.id)
     }
-}
-
-fn message_datetime(
-    value: &str,
-    timezone: &impl chrono::TimeZone,
-) -> Option<chrono::NaiveDateTime> {
-    Some(
-        DateTime::parse_from_rfc3339(value)
-            .ok()?
-            .with_timezone(timezone)
-            .naive_local(),
-    )
-}
-
-fn chat_starts_day(
-    messages: &[crate::model::Message],
-    index: usize,
-    timezone: &impl chrono::TimeZone,
-) -> bool {
-    index == 0 || {
-        let date = |value: &str| message_datetime(value, timezone).map(|time| time.date());
-        date(&messages[index].created_at) != date(&messages[index - 1].created_at)
-    }
-}
-
-fn draft_key(workspace: &Workspace) -> String {
-    let owner = if workspace.session.mode == "preview" {
-        "preview".to_string()
-    } else if workspace.session.server_id.is_empty() {
-        "offline".to_string()
-    } else {
-        workspace.session.server_id.clone()
-    };
-    format!("{owner}\u{0}{}", workspace.session.channel_id)
 }
 
 fn server_role_label(role: &str) -> &'static str {
@@ -10432,7 +9412,7 @@ mod tests {
         assert_eq!(list.logical_scroll_top().item_ix, 1);
         assert_eq!(
             list.logical_scroll_top().offset_in_item,
-            gpui_kit::px(super::CHAT_DATE_SEPARATOR_HEIGHT)
+            gpui_kit::px(super::chat::CHAT_DATE_SEPARATOR_HEIGHT)
         );
 
         let mut earlier_day = vec![message("yesterday", "2026-10-28T12:00:00Z")];
