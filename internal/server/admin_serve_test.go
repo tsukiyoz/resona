@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -11,7 +12,7 @@ import (
 	w "github.com/tsukiyoz/resona/internal/nativewire"
 )
 
-func TestServeWithAdminReleasesBothListenersOnCancellation(t *testing.T) {
+func TestServeWithAdminSeparatesAndReleasesListeners(t *testing.T) {
 	store := testStore(t, t.TempDir())
 	s, err := Listen("127.0.0.1:0", Config{Store: store, Name: "test", NoiseKey: []byte(strings.Repeat("k", 32)), Channels: []w.Channel{{ID: 1, Name: "Lobby"}}})
 	if err != nil {
@@ -22,13 +23,21 @@ func TestServeWithAdminReleasesBothListenersOnCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	address := l.Addr().String()
+	d, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		l.Close()
+		t.Fatal(err)
+	}
+	docs := d.Addr().String()
 	l.Close()
+	d.Close()
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- s.ServeWithAdmin(ctx, address, "") }()
+	go func() { done <- s.ServeWithAdmin(ctx, address, "", docs) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		conn, err := net.DialTimeout("tcp", address, 20*time.Millisecond)
+		conn, err := net.DialTimeout("tcp", docs, 20*time.Millisecond)
 		if err == nil {
 			conn.Close()
 			break
@@ -39,6 +48,28 @@ func TestServeWithAdminReleasesBothListenersOnCancellation(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	client := &http.Client{Timeout: time.Second}
+	defer client.CloseIdleConnections()
+	for _, tc := range []struct {
+		address, path string
+		status        int
+	}{
+		{address, "/admin/", 200},
+		{address, adminBase + "/openapi.json", 404},
+		{address, "/openapi.json", 404},
+		{docs, "/", 200},
+		{docs, "/openapi.json", 200},
+		{docs, "/admin/", 404},
+	} {
+		response, err := client.Get("http://" + tc.address + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != tc.status {
+			t.Errorf("GET %s%s: got %d, want %d", tc.address, tc.path, response.StatusCode, tc.status)
+		}
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -48,11 +79,13 @@ func TestServeWithAdminReleasesBothListenersOnCancellation(t *testing.T) {
 	case <-time.After(4 * time.Second):
 		t.Fatal("shutdown did not join workers")
 	}
-	reopened, err := net.Listen("tcp", address)
-	if err != nil {
-		t.Fatal("HTTP listener leaked", err)
+	for _, address := range []string{address, docs} {
+		reopened, err := net.Listen("tcp", address)
+		if err != nil {
+			t.Fatal("HTTP listener leaked", err)
+		}
+		reopened.Close()
 	}
-	reopened.Close()
 }
 
 func TestAdminStaticAssetsAreLocalAndProtectedByOrigin(t *testing.T) {

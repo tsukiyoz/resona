@@ -63,15 +63,21 @@ func (s *Server) SetConnectionPassword(ctx context.Context, actor, password, rev
 	return err
 }
 
+type adminPasswordInput struct {
+	Revision string `json:"revision" minLength:"1" doc:"Use connection_password.revision, separate from the server state revision."`
+	Password string `json:"password" required:"false" format:"password" doc:"Required for PUT (8 to 1024 UTF-8 bytes). Omit for POST."`
+}
+
+type adminPasswordOutput struct {
+	Password string `json:"password" format:"password" doc:"New password, returned once. Subsequent state queries cannot retrieve it."`
+}
+
 func (a *AdminConsole) connectionPassword(wr http.ResponseWriter, r *http.Request) {
 	session, ok := a.authenticate(wr, r)
 	if !ok {
 		return
 	}
-	var v struct {
-		Revision string `json:"revision"`
-		Password string `json:"password"`
-	}
+	var v adminPasswordInput
 	if !adminDecode(wr, r, &v) {
 		return
 	}
@@ -87,8 +93,8 @@ func (a *AdminConsole) connectionPassword(wr http.ResponseWriter, r *http.Reques
 		return
 	}
 	if r.Method == http.MethodPost {
-		adminJSON(wr, 200, map[string]string{"password": v.Password})
+		adminJSON(wr, 200, adminPasswordOutput{Password: v.Password})
 	} else {
-		adminJSON(wr, 200, map[string]bool{"ok": true})
+		adminJSON(wr, 200, adminOKBody{OK: true})
 	}
 }

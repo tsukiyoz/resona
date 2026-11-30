@@ -37,6 +37,10 @@ cp "$repo_dir/deploy/README.md" "$package/README.md"
 cp "$repo_dir/docs/noise-license.txt" "$package/noise-license.txt"
 cp "$repo_dir/docs/pake-licenses.txt" "$package/pake-licenses.txt"
 cp "$repo_dir/docs/nats-license.txt" "$package/nats-license.txt"
+mkdir "$package/swagger-ui-licenses"
+for file in LICENSE NOTICE swagger-ui-bundle.js.LICENSE.txt; do
+  cp "$repo_dir/internal/server/swaggerui/$file" "$package/swagger-ui-licenses/$file"
+done
 chmod 755 "$package/activate.sh" "$package/resona-server"
 touch "$package/.resona-deploy-package"
 go version -m "$package/resona-server" > "$package/BUILD_INFO.txt"

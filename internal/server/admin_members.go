@@ -157,11 +157,9 @@ func (s *Server) moderateMember(ctx context.Context, actor string, actorPeer *pe
 	return nil
 }
 
-func (a *AdminConsole) registerMembers() {
-	a.mux.HandleFunc("PUT "+adminBase+"/roles/{identity}", a.role)
-	a.mux.HandleFunc("POST "+adminBase+"/members/{id}/{action}", a.member)
-	a.mux.HandleFunc("POST "+adminBase+"/bans/{identity}", a.ban)
-	a.mux.HandleFunc("DELETE "+adminBase+"/bans/{identity}", a.ban)
+type adminRoleInput struct {
+	Revision uint64 `json:"revision" minimum:"1"`
+	Role     string `json:"role" enum:"admin,member"`
 }
 
 func (a *AdminConsole) role(wr http.ResponseWriter, r *http.Request) {
@@ -169,10 +167,7 @@ func (a *AdminConsole) role(wr http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var v struct {
-		Revision uint64 `json:"revision"`
-		Role     string `json:"role"`
-	}
+	var v adminRoleInput
 	if !adminDecode(wr, r, &v) {
 		return
 	}
@@ -190,7 +185,7 @@ func (a *AdminConsole) role(wr http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.server.notifyAdminChange()
-	adminJSON(wr, 200, map[string]bool{"ok": true})
+	adminJSON(wr, 200, adminOKBody{OK: true})
 }
 
 func (s *Server) notifyAdminChange() {
@@ -228,16 +223,18 @@ func (s *Server) moderationCommand(p *peer, f w.Frame) bool {
 	return true
 }
 
+type adminMemberInput struct {
+	Revision uint64 `json:"revision" minimum:"1"`
+	Instance string `json:"instance" minLength:"1" doc:"Session instance from the state snapshot."`
+	Channel  uint16 `json:"channel" required:"false" doc:"Required for move; ignored for kick."`
+}
+
 func (a *AdminConsole) member(wr http.ResponseWriter, r *http.Request) {
 	session, ok := a.authenticate(wr, r)
 	if !ok {
 		return
 	}
-	var v struct {
-		Revision uint64 `json:"revision"`
-		Instance string `json:"instance"`
-		Channel  uint16 `json:"channel"`
-	}
+	var v adminMemberInput
 	if !adminDecode(wr, r, &v) {
 		return
 	}
@@ -250,7 +247,13 @@ func (a *AdminConsole) member(wr http.ResponseWriter, r *http.Request) {
 		adminFailure(wr, err)
 		return
 	}
-	adminJSON(wr, 200, map[string]bool{"ok": true})
+	adminJSON(wr, 200, adminOKBody{OK: true})
+}
+
+type adminBanInput struct {
+	Revision uint64 `json:"revision" minimum:"1"`
+	Reason   string `json:"reason" required:"false" maxLength:"200"`
+	Minutes  int    `json:"minutes" required:"false" minimum:"0" maximum:"525600" doc:"Duration in minutes; required and greater than zero when creating a ban."`
 }
 
 func (a *AdminConsole) ban(wr http.ResponseWriter, r *http.Request) {
@@ -258,11 +261,7 @@ func (a *AdminConsole) ban(wr http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var v struct {
-		Revision uint64 `json:"revision"`
-		Reason   string `json:"reason"`
-		Minutes  int    `json:"minutes"`
-	}
+	var v adminBanInput
 	if !adminDecode(wr, r, &v) {
 		return
 	}
@@ -274,5 +273,5 @@ func (a *AdminConsole) ban(wr http.ResponseWriter, r *http.Request) {
 		adminFailure(wr, err)
 		return
 	}
-	adminJSON(wr, 200, map[string]bool{"ok": true})
+	adminJSON(wr, 200, adminOKBody{OK: true})
 }

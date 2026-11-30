@@ -3,6 +3,7 @@ COPY --chmod=755 resona-server /resona-server
 COPY noise-license.txt /licenses/noise-license.txt
 COPY pake-licenses.txt /licenses/pake-licenses.txt
 COPY nats-license.txt /licenses/nats-license.txt
+COPY swagger-ui-licenses/ /licenses/swagger-ui/
 USER 10001:10001
 ENV XDG_CONFIG_HOME=/data
 EXPOSE 9988/udp

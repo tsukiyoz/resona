@@ -82,21 +82,6 @@ func (s *Server) adminSnapshot(identity string) AdminSnapshot {
 	return state
 }
 
-func (a *AdminConsole) registerResources() {
-	a.mux.HandleFunc("GET "+adminBase+"/state", a.state)
-	a.mux.HandleFunc("GET "+adminBase+"/events", a.events)
-	a.mux.HandleFunc("POST "+adminBase+"/channels", a.channel)
-	a.mux.HandleFunc("PATCH "+adminBase+"/channels/{id}", a.channel)
-	a.mux.HandleFunc("DELETE "+adminBase+"/channels/{id}", a.channel)
-	a.mux.HandleFunc("POST "+adminBase+"/channels/{id}/order", a.channel)
-}
-
-func (a *AdminConsole) state(wr http.ResponseWriter, r *http.Request) {
-	if session, ok := a.authenticate(wr, r); ok {
-		adminJSON(wr, 200, a.snapshot(r.Context(), session.Identity))
-	}
-}
-
 func (a *AdminConsole) snapshot(ctx context.Context, identity string) AdminSnapshot {
 	state := a.server.adminSnapshot(identity)
 	state.Accounts, _ = a.server.config.Store.accounts.List(ctx)
@@ -190,19 +175,25 @@ func adminFailure(wr http.ResponseWriter, err error) {
 	}
 }
 
+type adminChannelInput struct {
+	Revision    uint64 `json:"revision" minimum:"1" doc:"Revision from the last state snapshot."`
+	Name        string `json:"name" required:"false"`
+	Description string `json:"description" required:"false"`
+	Bitrate     uint32 `json:"bitrate" required:"false"`
+	AdminOnly   bool   `json:"admin_only" required:"false"`
+	BeforeID    uint16 `json:"before_id" required:"false" doc:"Used only when reordering channels."`
+}
+
+type adminOKBody struct {
+	OK bool `json:"ok"`
+}
+
 func (a *AdminConsole) channel(wr http.ResponseWriter, r *http.Request) {
 	session, ok := a.authenticate(wr, r)
 	if !ok {
 		return
 	}
-	var v struct {
-		Revision    uint64 `json:"revision"`
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Bitrate     uint32 `json:"bitrate"`
-		AdminOnly   bool   `json:"admin_only"`
-		BeforeID    uint16 `json:"before_id"`
-	}
+	var v adminChannelInput
 	if !adminDecode(wr, r, &v) {
 		return
 	}
@@ -229,7 +220,7 @@ func (a *AdminConsole) channel(wr http.ResponseWriter, r *http.Request) {
 	}
 	code, err := a.server.mutateChannelAt(r.Context(), session.Identity, v.Revision, kind, uint16(id), v.BeforeID, v.Name, v.Description, ChannelOptions{Bitrate: v.Bitrate, AdminOnly: v.AdminOnly})
 	if code == w.OK {
-		adminJSON(wr, 200, map[string]bool{"ok": true})
+		adminJSON(wr, 200, adminOKBody{OK: true})
 		return
 	}
 	if errors.Is(err, ErrConflict) {

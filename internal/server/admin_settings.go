@@ -8,11 +8,11 @@ import (
 )
 
 type ServerSettings struct {
-	Name              string `json:"name"`
-	MaxClients        int    `json:"max_clients"`
-	ChatMaxMessages   int64  `json:"chat_max_messages"`
-	ChatMaxBytes      int64  `json:"chat_max_bytes"`
-	ChatMaxAgeSeconds int64  `json:"chat_max_age_seconds"`
+	Name              string `json:"name" minLength:"1" maxLength:"100"`
+	MaxClients        int    `json:"max_clients" minimum:"1" maximum:"64"`
+	ChatMaxMessages   int64  `json:"chat_max_messages" minimum:"1" maximum:"10000"`
+	ChatMaxBytes      int64  `json:"chat_max_bytes" minimum:"16384" maximum:"4294967296"`
+	ChatMaxAgeSeconds int64  `json:"chat_max_age_seconds" minimum:"1" maximum:"31536000"`
 }
 
 func validSettings(v ServerSettings) bool {
@@ -96,15 +96,17 @@ func (s *Server) SetSettings(ctx context.Context, actor string, v ServerSettings
 	return nil
 }
 
+type adminSettingsInput struct {
+	Revision uint64         `json:"revision" minimum:"1"`
+	Settings ServerSettings `json:"settings"`
+}
+
 func (a *AdminConsole) settings(wr http.ResponseWriter, r *http.Request) {
 	session, ok := a.authenticate(wr, r)
 	if !ok {
 		return
 	}
-	var v struct {
-		Revision uint64         `json:"revision"`
-		Settings ServerSettings `json:"settings"`
-	}
+	var v adminSettingsInput
 	if !adminDecode(wr, r, &v) {
 		return
 	}
@@ -116,5 +118,5 @@ func (a *AdminConsole) settings(wr http.ResponseWriter, r *http.Request) {
 		adminFailure(wr, err)
 		return
 	}
-	adminJSON(wr, 200, map[string]bool{"ok": true})
+	adminJSON(wr, 200, adminOKBody{OK: true})
 }

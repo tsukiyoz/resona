@@ -27,6 +27,7 @@ COPY --chmod=755 deploy/server-entrypoint.sh /usr/local/bin/server-entrypoint
 COPY docs/noise-license.txt /usr/share/licenses/resona/noise-license.txt
 COPY docs/pake-licenses.txt /usr/share/licenses/resona/pake-licenses.txt
 COPY docs/nats-license.txt /usr/share/licenses/resona/nats-license.txt
+COPY internal/server/swaggerui/LICENSE internal/server/swaggerui/NOTICE internal/server/swaggerui/swagger-ui-bundle.js.LICENSE.txt /usr/share/licenses/resona/swagger-ui/
 ENV XDG_CONFIG_HOME=/data
 USER 10001:10001
 EXPOSE 9988/udp

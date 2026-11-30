@@ -31,12 +31,24 @@ type adminSession struct {
 	Account        accounts.Account
 }
 
+type adminLoginInput struct {
+	Username string `json:"username"`
+	Password string `json:"password" format:"password"`
+}
+
+type adminSessionOutput struct {
+	CSRF     string    `json:"csrf" doc:"Send this value in X-CSRF-Token for writes."`
+	Expires  time.Time `json:"expires"`
+	Identity string    `json:"identity"`
+}
+
 // AdminConsole owns bounded in-memory browser sessions; it creates no background
 // workers or NATS consumers. The caller owns the HTTP server's lifetime.
 type AdminConsole struct {
 	server      *Server
 	origin      *url.URL
 	mux         *http.ServeMux
+	openAPI     []byte
 	mu          sync.Mutex
 	sessions    map[string]adminSession
 	loginBucket bucket
@@ -53,14 +65,9 @@ func NewAdminConsole(s *Server, origin string) (*AdminConsole, error) {
 	}
 	u.Path = ""
 	a := &AdminConsole{server: s, origin: u, mux: http.NewServeMux(), sessions: make(map[string]adminSession), requests: make(chan struct{}, 32)}
-	a.mux.HandleFunc("POST "+adminBase+"/login", a.login)
-	a.mux.HandleFunc("POST "+adminBase+"/logout", a.logout)
-	a.mux.HandleFunc("GET "+adminBase+"/session", a.sessionInfo)
-	a.registerResources()
-	a.registerMembers()
-	a.mux.HandleFunc("PUT "+adminBase+"/settings", a.settings)
-	a.mux.HandleFunc("PUT "+adminBase+"/server-password", a.connectionPassword)
-	a.mux.HandleFunc("POST "+adminBase+"/server-password", a.connectionPassword)
+	if a.openAPI, err = a.registerAdminAPI(); err != nil {
+		return nil, err
+	}
 	assets, _ := fs.Sub(adminAssets, "web")
 	a.mux.Handle("GET /admin/", http.StripPrefix("/admin/", http.FileServer(http.FS(assets))))
 	a.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +104,11 @@ func adminJSON(w http.ResponseWriter, code int, value any) {
 }
 
 func adminError(w http.ResponseWriter, code int, message string) {
-	adminJSON(w, code, map[string]string{"error": message})
+	adminJSON(w, code, adminErrorBody{Message: message})
+}
+
+type adminErrorBody struct {
+	Message string `json:"error"`
 }
 
 func adminDecode(w http.ResponseWriter, r *http.Request, into any) bool {
@@ -132,10 +143,7 @@ func (a *AdminConsole) login(w http.ResponseWriter, r *http.Request) {
 		adminError(w, http.StatusTooManyRequests, "登录过于频繁，请稍后再试")
 		return
 	}
-	var v struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
+	var v adminLoginInput
 	if !adminDecode(w, r, &v) {
 		return
 	}
@@ -179,7 +187,7 @@ func (a *AdminConsole) login(w http.ResponseWriter, r *http.Request) {
 	a.sessions[sessionKey(secret)] = session
 	a.mu.Unlock()
 	http.SetCookie(w, a.cookie(secret, expires))
-	adminJSON(w, http.StatusOK, map[string]any{"identity": session.Identity, "csrf": session.CSRF, "expires": session.Expires})
+	adminJSON(w, http.StatusOK, adminSessionOutput{Identity: session.Identity, CSRF: session.CSRF, Expires: session.Expires})
 }
 
 func (a *AdminConsole) authenticate(w http.ResponseWriter, r *http.Request) (adminSession, bool) {
@@ -231,11 +239,11 @@ func (a *AdminConsole) logout(w http.ResponseWriter, r *http.Request) {
 	expired := a.cookie("", time.Unix(1, 0))
 	expired.MaxAge = -1
 	http.SetCookie(w, expired)
-	adminJSON(w, 200, map[string]bool{"ok": true})
+	adminJSON(w, 200, adminOKBody{OK: true})
 }
 
 func (a *AdminConsole) sessionInfo(w http.ResponseWriter, r *http.Request) {
 	if s, ok := a.authenticate(w, r); ok {
-		adminJSON(w, 200, map[string]any{"identity": s.Identity, "csrf": s.CSRF, "expires": s.Expires})
+		adminJSON(w, 200, adminSessionOutput{Identity: s.Identity, CSRF: s.CSRF, Expires: s.Expires})
 	}
 }

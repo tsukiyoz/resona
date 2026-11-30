@@ -59,3 +59,19 @@ mute and listen intent. No authorization/storage work is added per voice frame.
 Admin may move/kick ordinary members/guests; Owner may also moderate admins.
 Only Owner may ban/unban non-Owner identities. Kicks stop automatic reconnect but
 retain account recovery credentials for a later explicit connection.
+
+## 2026-11-30: OpenAPI for the admin HTTP API
+
+Use Huma v2.39.0 with `humago` on the existing `net/http` mux. Document all
+management operations using their Go wire types, including login, event streams,
+and password changes. Route registration and OpenAPI operation metadata are
+defined together. Keep the existing handlers and decoder for writes and events
+to preserve the body limit, error envelope, status codes, session and CSRF checks,
+and streaming behavior.
+
+Publish documentation only on the optional `--admin-docs-listen` listener. Its
+separate mux serves Swagger UI at `/` and the spec at `/openapi.json` without
+admin sessions or runtime server data. The admin listener serves neither. The
+embedded Swagger UI assets are pinned and the page disables operation execution
+and external validation. Operators control access to the docs listener separately
+through its bind address, Docker port mapping, or reverse proxy.

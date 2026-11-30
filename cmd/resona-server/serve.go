@@ -16,7 +16,7 @@ import (
 
 func newServeCommand(configDir string) *cobra.Command {
 	var store storeOptions
-	var address, name, keyPath, adminListen, adminOrigin string
+	var address, name, keyPath, adminListen, adminOrigin, adminDocsListen string
 	var maxClients, voiceQueueSlots int
 	cmd := &cobra.Command{
 		Use: "serve", Short: "Run the voice server", Args: cobra.NoArgs,
@@ -46,7 +46,7 @@ func newServeCommand(configDir string) *cobra.Command {
 				slog.Info("server listening", "address", s.Addr().String(), "version", version.Current().String(), "voice_queue_slots", voiceQueueSlots)
 				pub, _ := noiseudp.PublicKey(key)
 				slog.Info("server identity", "public_key", hex.EncodeToString(pub))
-				return s.ServeWithAdmin(cmd.Context(), adminListen, adminOrigin)
+				return s.ServeWithAdmin(cmd.Context(), adminListen, adminOrigin, adminDocsListen)
 			})
 		},
 	}
@@ -59,5 +59,6 @@ func newServeCommand(configDir string) *cobra.Command {
 	f.IntVar(&voiceQueueSlots, "voice-queue-slots", server.DefaultVoiceQueueSlots, "pending voice packets per recipient (1-256; restart to apply)")
 	f.StringVar(&adminListen, "admin-listen", "", "optional HTTP management bind address")
 	f.StringVar(&adminOrigin, "admin-origin", "", "browser origin; public origins require HTTPS")
+	f.StringVar(&adminDocsListen, "admin-docs-listen", "", "optional separate HTTP address for read-only API docs (no login; requires --admin-listen)")
 	return cmd
 }
