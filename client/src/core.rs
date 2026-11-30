@@ -3,7 +3,9 @@ use crate::{
     audio, build_info::BuildInfo, config, credentials, diagnostics, lifecycle, model,
     noise::CancellationToken, resources, session, updates, workspace::Projection,
 };
-use serde_json::{Value, json};
+mod command;
+use crate::workspace::Preview;
+pub use command::{ChannelSettings, Command, Intent, Moderation, Reply};
 use std::{
     path::PathBuf,
     sync::{
@@ -114,12 +116,11 @@ impl Handle {
         }
         self.app.updates.lock().await.prepare_install().await
     }
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        let urgent = matches!(
-            method,
-            "DisconnectServer" | "PrepareShutdown" | "Shutdown" | "StopNotifications"
-        ) || (method == "SetPushToTalk" && params["pressed"] == false);
-        let _slot = if urgent {
+    pub async fn request(&self, command: Command) -> Result<Reply> {
+        if matches!(command, Command::InstallUpdate) {
+            return self.prepare_update().await.map(Reply::PreparedUpdate);
+        }
+        let _slot = if command.urgent() {
             None
         } else {
             Some(
@@ -132,7 +133,7 @@ impl Handle {
         };
         tokio::select! { biased;
             _=self.app.cancel.cancelled()=>Err("客户端已关闭".into()),
-            result=self.app.dispatch(method,params)=>result,
+            result=self.app.dispatch(command)=>result,
         }
     }
 }
@@ -350,8 +351,8 @@ impl App {
         let snapshot = life.connection.as_ref().map(|c| c.state.borrow().clone());
         (life, snapshot)
     }
-    fn workspace(&self) -> Value {
-        json!(*self.publish.borrow().workspace)
+    fn workspace(&self) -> Reply {
+        Reply::Workspace(self.publish.borrow().workspace.clone())
     }
     fn refresh(&self, workspace: bool) {
         let mut local = self.lock();
@@ -452,7 +453,7 @@ impl App {
         config: audio::Config,
         monitor: bool,
         expected: Option<u64>,
-    ) -> Result<Value> {
+    ) -> Result<model::VoiceState> {
         let _operation = self.voice_operation.lock().await;
         if self.lock().monitor_restore.is_some() {
             return Err("请先停止麦克风试听".into());
@@ -464,7 +465,7 @@ impl App {
         config: audio::Config,
         monitor: bool,
         expected: Option<u64>,
-    ) -> Result<Value> {
+    ) -> Result<model::VoiceState> {
         config.validate()?;
         let (life, _) = self.snapshot();
         if expected.is_some_and(|g| g != life.generation) || self.lock().closing {
@@ -531,7 +532,7 @@ impl App {
                 local.ready_generation = connected.then_some(life.generation);
                 drop(local);
                 self.refresh(true);
-                Ok(json!(state))
+                Ok(model::VoiceState::from(&state))
             }
             Err(error) => {
                 self.recorder.record(
@@ -626,33 +627,21 @@ impl App {
         self.refresh(true);
         Ok(())
     }
-    async fn dispatch(self: &Arc<Self>, method: &str, mut params: Value) -> Result<Value> {
-        if self.lock().closing
-            && !matches!(
-                method,
-                "PrepareShutdown"
-                    | "Shutdown"
-                    | "StopNotifications"
-                    | "GetVoiceState"
-                    | "GetWorkspace"
-                    | "GetCapabilities"
-                    | "GetCoreInfo"
-                    | "GetMicrophoneTestState"
-            )
-        {
+    async fn dispatch(self: &Arc<Self>, command: Command) -> Result<Reply> {
+        use Command::*;
+        if self.lock().closing && !command.allowed_during_shutdown() {
             return Err("客户端正在退出".into());
         }
-        let string = |key: &str| {
-            params
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
+        let preview = match &command {
+            OpenPreview => Some(Preview::Open),
+            LeavePreview => Some(Preview::Leave),
+            SendPreviewMessage { text } => Some(Preview::Send(text)),
+            SelectChannel { id } if self.lock().projection.workspace.session.mode == "preview" => {
+                Some(Preview::Select(id))
+            }
+            _ => None,
         };
-        if matches!(method, "OpenPreview" | "LeavePreview" | "SendMessage")
-            || method == "SelectChannel"
-                && self.lock().projection.workspace.session.mode == "preview"
-        {
+        if let Some(action) = preview {
             if !cfg!(debug_assertions) {
                 return Err("本地预览仅用于调试构建".into());
             }
@@ -662,27 +651,51 @@ impl App {
             ) {
                 return Err("请先断开服务器".into());
             }
-            self.lock()
-                .projection
-                .preview(method, &string("id"), &string("text"))?;
+            self.lock().projection.preview(action)?;
             self.refresh(true);
             return Ok(self.workspace());
         }
-        match method {
-            "GetCapabilities" => Ok(
-                json!({"protocolVersion":1,"platform":std::env::consts::OS,"securePasswordStorage":self.secure_storage,"voice":true,"audioProcessors":self.processors}),
-            ),
-            "GetCoreInfo" => Ok(json!(self.options.info)),
-            "GetWorkspace" => Ok(self.workspace()),
-            "GetVoiceState" => Ok(json!(self.publish.borrow().voice)),
-            "GetMicrophoneTestState" => Ok(json!(self.publish.borrow().microphone_test)),
-            "GetAudioDevices" => tokio::task::spawn_blocking(audio::Device::list)
+        match command {
+            GetCapabilities => Ok(Reply::Capabilities(model::Capabilities {
+                protocol_version: 1,
+                platform: std::env::consts::OS.into(),
+                secure_password_storage: self.secure_storage,
+                voice: true,
+                audio_processors: self
+                    .processors
+                    .iter()
+                    .map(|p| model::ProcessorOption {
+                        phase: p.phase.into(),
+                        name: p.name.into(),
+                        id: p.id.into(),
+                        display_name: p.display_name.into(),
+                        description: p.description.into(),
+                    })
+                    .collect(),
+            })),
+            GetCoreInfo => Ok(Reply::CoreInfo(self.options.info.clone())),
+            GetWorkspace => Ok(self.workspace()),
+            GetVoiceState => Ok(Reply::Voice(self.publish.borrow().voice.clone())),
+            GetMicrophoneTestState => {
+                Ok(Reply::Voice(self.publish.borrow().microphone_test.clone()))
+            }
+            GetAudioDevices => tokio::task::spawn_blocking(audio::Device::list)
                 .await
                 .map_err(|_| "无法枚举音频设备")?
-                .map(|v| json!(v)),
-            "SetResourceInterest" => {
-                let interest: resources::Interest =
-                    serde_json::from_value(params).map_err(|_| "资源范围无效")?;
+                .map(|devices| {
+                    Reply::Devices(
+                        devices
+                            .into_iter()
+                            .map(|d| model::AudioDevice {
+                                id: d.id,
+                                name: d.name,
+                                kind: d.kind.into(),
+                                is_default: d.default,
+                            })
+                            .collect(),
+                    )
+                }),
+            SetResourceInterest(interest) => {
                 if interest.all_members && !interest.all_channels {
                     return Err("成员关注需要频道范围".into());
                 }
@@ -691,42 +704,33 @@ impl App {
                 if interest.active {
                     self.refresh(true);
                 }
-                Ok(json!(true))
+                Ok(Reply::Done)
             }
-            "SaveServer"
-            | "DeleteServer"
-            | "ForgetServerPassword"
-            | "GetServerCredentialStatus" => self.profile_command(method, params).await,
-            "ConnectSavedServer" | "ConnectServerWithPassword" => {
-                let id = string("id");
-                let saved = method == "ConnectSavedServer";
-                let password = Zeroizing::new(
-                    params
-                        .get_mut("password")
-                        .and_then(|v| v.take().as_str().map(str::to_owned))
-                        .unwrap_or_default(),
-                );
-                let remember = params["remember"].as_bool().unwrap_or(false);
-                self.connect(id, password, remember, saved).await
-            }
-            "DisconnectServer" => {
+            command @ (SaveServer { .. }
+            | DeleteServer { .. }
+            | ForgetServerPassword { .. }
+            | GetServerCredentialStatus { .. }) => self.profile_command(command).await,
+            ConnectSavedServer { id } => self.connect(id, Zeroizing::default(), false, true).await,
+            ConnectServerWithPassword {
+                id,
+                password,
+                remember,
+            } => self.connect(id, password, remember, false).await,
+            DisconnectServer => {
                 self.connection_revision.fetch_add(1, Ordering::AcqRel);
                 let _lock = self.connection_operation.lock().await;
                 self.stop_voice_and_disconnect().await?;
                 Ok(self.workspace())
             }
-            "RetryConnection" => {
-                self.life
-                    .retry(string("sessionID"))
-                    .await
-                    .map_err(str::to_owned)?;
+            RetryConnection { session } => {
+                self.life.retry(session).await.map_err(str::to_owned)?;
                 Ok(self.workspace())
             }
-            "AccountCommand" => {
-                let id = string("sessionID");
-                let action = string("action");
-                let username = string("username");
-                let nickname = string("nickname");
+            Account {
+                session: id,
+                request: command,
+            } => {
+                let action = command.action.clone();
                 if ![
                     "register",
                     "password",
@@ -738,22 +742,6 @@ impl App {
                 {
                     return Err("未知用户操作".into());
                 }
-                let mut secret = |key: &str| {
-                    Zeroizing::new(
-                        params
-                            .get_mut(key)
-                            .and_then(|v| v.take().as_str().map(str::to_owned))
-                            .unwrap_or_default(),
-                    )
-                };
-                let command = session::AccountRequest {
-                    action: action.clone(),
-                    username,
-                    nickname,
-                    password: secret("password"),
-                    token: secret("token"),
-                    new_password: secret("newPassword"),
-                };
                 command.validate().map_err(str::to_owned)?;
                 self.command(&id, session::Command::Account(command))
                     .await?;
@@ -766,8 +754,8 @@ impl App {
                 self.refresh(true);
                 Ok(self.workspace())
             }
-            "SelectChannel" => {
-                let id = channel(&string("id"))?;
+            SelectChannel { id } => {
+                let id = channel(&id)?;
                 let session = {
                     let mut local = self.lock();
                     if !local
@@ -794,19 +782,18 @@ impl App {
                 result?;
                 Ok(self.workspace())
             }
-            "ClaimServerOwner" => {
-                self.command(
-                    &string("sessionID"),
-                    session::Command::ClaimOwner(string("token")),
-                )
-                .await?;
+            ClaimServerOwner { session, token } => {
+                self.command(&session, session::Command::ClaimOwner(token))
+                    .await?;
                 self.refresh(true);
                 Ok(self.workspace())
             }
-            "PokeUser" => {
-                let id = string("sessionID");
-                let target = channel(&string("userID"))?;
-                let instance = string("instance");
+            PokeUser {
+                session: id,
+                user,
+                instance,
+            } => {
+                let target = channel(&user)?;
                 {
                     let local = self.lock();
                     let workspace = &local.projection.workspace;
@@ -822,17 +809,20 @@ impl App {
                 }
                 self.command(&id, session::Command::Poke { target, instance })
                     .await?;
-                Ok(json!({}))
+                Ok(Reply::Done)
             }
-            "ModerateMember" => {
-                let id = string("sessionID");
-                let target = channel(&string("userID"))?;
-                let instance = string("instance");
-                let action = string("action");
-                let destination = if action == "move" {
-                    channel(&string("channelID"))?
-                } else {
-                    0
+            ModerateMember {
+                session: id,
+                user,
+                instance,
+                action,
+            } => {
+                let target = channel(&user)?;
+                let (action, destination) = match action {
+                    Moderation::Kick => ("kick", 0),
+                    Moderation::Move {
+                        channel: destination,
+                    } => ("move", channel(&destination)?),
                 };
                 {
                     let local = self.lock();
@@ -856,63 +846,78 @@ impl App {
                     session::Command::ModerateMember {
                         target,
                         instance,
-                        action,
+                        action: action.into(),
                         channel: destination,
                     },
                 )
                 .await?;
-                Ok(json!({}))
+                Ok(Reply::Done)
             }
-            "CreateChannel" | "UpdateChannel" | "DeleteChannel" | "ReorderChannel" => {
-                let command = match method {
-                    "CreateChannel" => session::Command::CreateChannel {
-                        admin_only: params["adminOnly"].as_bool().unwrap_or(false),
-                        name: string("name"),
-                        description: string("description"),
-                        bitrate: params["bitrate"]
-                            .as_u64()
-                            .unwrap_or(48000)
-                            .try_into()
-                            .map_err(|_| "码率无效")?,
+            CreateChannel { session, settings } => {
+                self.command(
+                    &session,
+                    session::Command::CreateChannel {
+                        admin_only: settings.admin_only,
+                        name: settings.name,
+                        description: settings.description,
+                        bitrate: settings.bitrate,
                     },
-                    "UpdateChannel" => session::Command::UpdateChannel {
-                        admin_only: params["adminOnly"].as_bool().unwrap_or(false),
-                        id: channel(&string("channelID"))?,
-                        name: string("name"),
-                        description: string("description"),
-                        bitrate: params["bitrate"]
-                            .as_u64()
-                            .unwrap_or(48000)
-                            .try_into()
-                            .map_err(|_| "码率无效")?,
-                    },
-                    "ReorderChannel" => session::Command::ReorderChannel {
-                        id: channel(&string("channelID"))?,
-                        before: if string("beforeID").is_empty() {
-                            0
-                        } else {
-                            channel(&string("beforeID"))?
-                        },
-                    },
-                    _ => session::Command::DeleteChannel(channel(&string("channelID"))?),
-                };
-                self.command(&string("sessionID"), command).await?;
-                Ok(json!({}))
+                )
+                .await?;
+                Ok(Reply::Done)
             }
-            "SendChannelMessage" | "RetryMessage" => {
+            UpdateChannel {
+                session,
+                id,
+                settings,
+            } => {
+                self.command(
+                    &session,
+                    session::Command::UpdateChannel {
+                        id: channel(&id)?,
+                        admin_only: settings.admin_only,
+                        name: settings.name,
+                        description: settings.description,
+                        bitrate: settings.bitrate,
+                    },
+                )
+                .await?;
+                Ok(Reply::Done)
+            }
+            DeleteChannel { session, id } => {
+                self.command(&session, session::Command::DeleteChannel(channel(&id)?))
+                    .await?;
+                Ok(Reply::Done)
+            }
+            ReorderChannel {
+                session,
+                id,
+                before,
+            } => {
+                self.command(
+                    &session,
+                    session::Command::ReorderChannel {
+                        id: channel(&id)?,
+                        before: before.as_deref().map(channel).transpose()?.unwrap_or(0),
+                    },
+                )
+                .await?;
+                Ok(Reply::Done)
+            }
+            command @ (SendChannelMessage { .. } | RetryMessage { .. }) => {
                 let message = {
                     let mut local = self.lock();
-                    if method == "RetryMessage" {
-                        local.projection.retry(
-                            &string("id"),
-                            params["allowDuplicate"].as_bool().unwrap_or(false),
-                        )?
-                    } else {
-                        local.projection.enqueue(
-                            &string("sessionID"),
-                            &string("channelID"),
-                            string("text"),
-                        )?
+                    match command {
+                        RetryMessage {
+                            id,
+                            allow_duplicate,
+                        } => local.projection.retry(&id, allow_duplicate)?,
+                        SendChannelMessage {
+                            session,
+                            channel,
+                            text,
+                        } => local.projection.enqueue(&session, &channel, text)?,
+                        _ => unreachable!(),
                     }
                 };
                 let (life, snapshot) = self.snapshot();
@@ -941,68 +946,62 @@ impl App {
                 self.refresh(true);
                 Ok(self.workspace())
             }
-            "RetryChannelChat" => {
-                self.command(
-                    &string("sessionID"),
-                    session::Command::ChatSync(channel(&string("channelID"))?),
-                )
-                .await?;
-                Ok(json!({}))
+            RetryChannelChat {
+                session,
+                channel: id,
+            } => {
+                self.command(&session, session::Command::ChatSync(channel(&id)?))
+                    .await?;
+                Ok(Reply::Done)
             }
-            "LoadChannelHistory" => {
+            LoadChannelHistory {
+                session,
+                channel: id,
+                epoch,
+                generation,
+                before,
+            } => {
                 self.command(
-                    &string("sessionID"),
+                    &session,
                     session::Command::ChatHistory {
-                        channel: channel(&string("channelID"))?,
-                        epoch: params["epoch"]
-                            .as_u64()
-                            .and_then(|n| u32::try_from(n).ok())
-                            .ok_or("缺少频道代次")?,
-                        generation: params["generation"].as_u64().ok_or("缺少消息代次")?,
-                        before: params["before"].as_u64().ok_or("缺少消息游标")?,
+                        channel: channel(&id)?,
+                        epoch,
+                        generation,
+                        before,
                     },
                 )
                 .await?;
                 self.refresh(true);
-                Ok(json!({}))
+                Ok(Reply::Done)
             }
-            "SetUserPlayback" => {
-                let id = string("userID");
-                let instance = string("instance");
-                let volume = params["volume"]
-                    .as_i64()
-                    .ok_or("缺少收听增益")?
-                    .clamp(0, 794) as i32;
-                let muted = params["muted"].as_bool().ok_or("缺少静音参数")?;
-                {
-                    let mut local = self.lock();
-                    local.projection.playback(
-                        &string("sessionID"),
-                        &id,
-                        &instance,
-                        volume,
-                        muted,
-                    )?;
-                }
+            SetUserPlayback {
+                session,
+                user,
+                instance,
+                volume,
+                muted,
+            } => {
+                self.lock().projection.playback(
+                    &session,
+                    &user,
+                    &instance,
+                    i32::from(volume.min(794)),
+                    muted,
+                )?;
                 self.refresh(true);
                 Ok(self.workspace())
             }
-            "SetVoicePreferences" | "ConfigureVoice" => {
-                let mut config: audio::Config =
-                    serde_json::from_value(params).map_err(|_| "语音设置无效")?;
-                if method == "SetVoicePreferences" {
-                    if self.life.state.borrow().mode == lifecycle::Mode::Connected {
-                        return Err("连接期间请使用语音设置".into());
-                    }
-                    config.enabled = false;
-                    config.muted = true;
+            SetVoicePreferences(mut config) => {
+                if self.life.state.borrow().mode == lifecycle::Mode::Connected {
+                    return Err("连接期间请使用语音设置".into());
                 }
-                self.configure(config, false, None).await
+                config.enabled = false;
+                config.muted = true;
+                self.configure(config, false, None).await.map(Reply::Voice)
             }
-            "ConfigureMicrophoneTest" => {
+            ConfigureVoice(config) => self.configure(config, false, None).await.map(Reply::Voice),
+            ConfigureMicrophoneTest(config) => {
                 let _operation = self.voice_operation.lock().await;
-                let config: audio::Config =
-                    serde_json::from_value(params).map_err(|_| "麦克风设置无效")?;
                 let generation = self.life.state.borrow().generation;
                 if config.enabled {
                     let previous = self.lock().monitor_restore.clone();
@@ -1015,7 +1014,7 @@ impl App {
                         self.lock().monitor_restore = previous;
                         self.refresh(true);
                     }
-                    result
+                    result.map(Reply::Voice)
                 } else {
                     let restore = self.lock().monitor_restore.clone();
                     match restore {
@@ -1026,71 +1025,73 @@ impl App {
                                 self.lock().monitor_restore = None;
                                 self.refresh(true);
                             }
-                            result.map(|_| json!(self.publish.borrow().microphone_test))
+                            result.map(|_| {
+                                Reply::Voice(self.publish.borrow().microphone_test.clone())
+                            })
                         }
-                        None => Ok(json!(self.publish.borrow().microphone_test)),
+                        None => Ok(Reply::Voice(self.publish.borrow().microphone_test.clone())),
                     }
                 }
             }
-            "SetPushToTalk" => {
-                self.audio
-                    .ptt(params["pressed"].as_bool().unwrap_or(false))?;
-                Ok(json!(self.publish.borrow().voice))
+            SetPushToTalk { pressed } => {
+                self.audio.ptt(pressed)?;
+                Ok(Reply::Voice(self.publish.borrow().voice.clone()))
             }
-            "SetInputGain" | "SetOutputGain" => {
+            command @ (SetInputGain { .. } | SetOutputGain { .. }) => {
                 let _operation = self.voice_operation.lock().await;
                 let mut config = self.audio.state.borrow().config.clone();
-                let gain = params[if method == "SetInputGain" {
-                    "inputGain"
-                } else {
-                    "volume"
-                }]
-                .as_i64()
-                .ok_or("缺少音量")?;
-                if method == "SetOutputGain" {
-                    if self.life.state.borrow().session_id != string("sessionID") {
-                        return Err("连接已改变".into());
+                let output = matches!(command, SetOutputGain { .. });
+                let gain = match command {
+                    SetOutputGain { session, volume } => {
+                        if self.life.state.borrow().session_id != session {
+                            return Err("连接已改变".into());
+                        }
+                        config.volume = i32::from(volume.min(794));
+                        volume.min(794)
                     }
-                    config.volume = gain.clamp(0, 794) as i32;
-                } else {
-                    config.input_gain = gain.clamp(0, 200) as i32;
-                }
-                let value = if method == "SetOutputGain" {
-                    config.volume
-                } else {
-                    config.input_gain
+                    SetInputGain { gain } => {
+                        config.input_gain = i32::from(gain.min(200));
+                        gain.min(200)
+                    }
+                    _ => unreachable!(),
                 };
                 let monitor = self.lock().monitor_restore.is_some();
                 self.configure_locked(config.clone(), monitor, None).await?;
-                if monitor {
-                    let mut local = self.lock();
-                    if let Some(restore) = &mut local.monitor_restore {
-                        if method == "SetOutputGain" {
-                            restore.volume = config.volume;
-                        } else {
-                            restore.input_gain = config.input_gain;
-                        }
+                if monitor && let Some(restore) = &mut self.lock().monitor_restore {
+                    if output {
+                        restore.volume = config.volume;
+                    } else {
+                        restore.input_gain = config.input_gain;
                     }
                 }
-                Ok(json!(value))
+                Ok(Reply::Gain(gain))
             }
-            "GetChannelDetails" | "GetUserDetails" => self.details(method, &params),
-            "CancelDetails" => Ok(json!(true)),
-            "GetIconResource" => Err("原生服务器不提供图标资源".into()),
-            "PlayNotification" => {
-                if !self.audio.state.borrow().config.deafened {
-                    self.sounds.play(
-                        &string("kind"),
-                        params["volume"].as_i64().unwrap_or(60).clamp(0, 100) as i32,
-                    )?;
+            GetChannelDetails { session, channel } => {
+                let local = self.lock();
+                let workspace = &local.projection.workspace;
+                if workspace.session.id != session || !workspace.connected() {
+                    return Err("连接已改变".into());
                 }
-                Ok(json!({}))
+                workspace
+                    .channels
+                    .iter()
+                    .find(|c| c.id == channel)
+                    .cloned()
+                    .map(Reply::Channel)
+                    .ok_or_else(|| "频道不存在".into())
             }
-            "StopNotifications" => {
+            GetIconResource => Err("原生服务器不提供图标资源".into()),
+            PlayNotification { kind, volume } => {
+                if !self.audio.state.borrow().config.deafened {
+                    self.sounds.play(&kind, i32::from(volume.min(100)))?;
+                }
+                Ok(Reply::Done)
+            }
+            StopNotifications => {
                 self.sounds.stop();
-                Ok(json!({}))
+                Ok(Reply::Done)
             }
-            "ExportDiagnostics" => {
+            ExportDiagnostics => {
                 let counters = self.audio.state.borrow().counters.clone();
                 use diagnostics::Field as F;
                 self.recorder.record(
@@ -1107,26 +1108,34 @@ impl App {
                 let recorder = self.recorder.clone();
                 let version = self.options.info.version.clone();
                 tokio::task::spawn_blocking(move || {
-                    recorder.export_default(&version).map(|p| json!(p))
+                    recorder.export_default(&version).map(Reply::DiagnosticPath)
                 })
                 .await
                 .map_err(|_| "导出诊断失败")?
             }
-            "GetUpdateStatus" => Ok(json!(self.publish.borrow().update)),
-            "CheckUpdate" => {
+            GetUpdateStatus => Ok(Reply::UpdateStatus(self.publish.borrow().update.clone())),
+            CheckUpdate => {
                 self.updates.lock().await.start()?;
-                Ok(json!(true))
+                Ok(Reply::Done)
             }
-            "CancelUpdate" => {
+            CancelUpdate => {
                 self.updates.lock().await.cancel();
-                Ok(json!(true))
+                Ok(Reply::Done)
             }
-            "GetUpdateRelease" => Ok(json!({"url":self.updates.lock().await.release_page()?})),
-            "DownloadUpdate" => {
+            GetUpdateRelease => self
+                .updates
+                .lock()
+                .await
+                .release_page()
+                .map(Reply::ReleasePage),
+            DownloadUpdate => {
                 self.updates.lock().await.download()?;
-                Ok(json!(true))
+                Ok(Reply::Done)
             }
-            "PrepareShutdown" => {
+            PrepareShutdown {
+                notification_enabled,
+                notification_volume,
+            } => {
                 self.connection_revision.fetch_add(1, Ordering::AcqRel);
                 {
                     let mut local = self.lock();
@@ -1135,75 +1144,51 @@ impl App {
                 }
                 let _lock = self.connection_operation.lock().await;
                 self.stop_voice_and_disconnect().await?;
-                if params["notificationEnabled"].as_bool().unwrap_or(false) {
+                if notification_enabled {
                     let _ = self
                         .sounds
-                        .play_and_wait(
-                            "disconnected",
-                            params["notificationVolume"]
-                                .as_i64()
-                                .unwrap_or(60)
-                                .clamp(0, 100) as i32,
-                        )
+                        .play_and_wait("disconnected", i32::from(notification_volume.min(100)))
                         .await;
                 }
-                Ok(json!({"ready":true}))
+                Ok(Reply::Done)
             }
-            "Shutdown" => {
+            Shutdown => {
                 self.cancel.cancel();
-                Ok(json!({}))
+                Ok(Reply::Done)
             }
-            _ => Err("不支持的客户端操作".into()),
+            OpenPreview | LeavePreview | SendPreviewMessage { .. } | InstallUpdate => {
+                unreachable!()
+            }
         }
     }
-    fn details(&self, method: &str, p: &Value) -> Result<Value> {
-        let local = self.lock();
-        let w = &local.projection.workspace;
-        let id = p[if method == "GetChannelDetails" {
-            "channelID"
-        } else {
-            "userID"
-        }]
-        .as_str()
-        .unwrap_or("");
-        if p["sessionID"].as_str() != Some(w.session.id.as_str()) || !w.connected() {
-            return Err("连接已改变".into());
-        }
-        if method == "GetChannelDetails" {
-            let c = w.channels.iter().find(|c| c.id == id).ok_or("频道不存在")?;
-            Ok(
-                json!({"id":c.id,"name":c.name,"description":c.description,"codec":format!("Opus · {} kbps",c.bitrate/1000),"members":c.members,"isDefault":c.is_default,"access":if c.admin_only {"管理员频道"} else {"普通频道"}}),
-            )
-        } else {
-            let u = w.users.iter().find(|u| u.id == id).ok_or("用户不存在")?;
-            Ok(
-                json!({"id":u.id,"nickname":u.nickname,"channelID":u.channel_id,"inputMuted":u.input_muted,"outputMuted":u.output_muted,"playbackVolume":u.playback_volume,"playbackMuted":u.playback_muted}),
-            )
-        }
-    }
-    async fn profile_command(self: &Arc<Self>, method: &str, mut p: Value) -> Result<Value> {
+    async fn profile_command(self: &Arc<Self>, command: Command) -> Result<Reply> {
         let _operation = self.credential_operation.lock().await;
-        let id = p["id"].as_str().unwrap_or("").to_owned();
         let current = self.lock().projection.workspace.servers.clone();
         let mut next = current.clone();
-        if method == "GetServerCredentialStatus" {
-            let profile = current
-                .iter()
-                .find(|s| s.id == id)
-                .ok_or("服务器书签不存在")?
-                .clone();
-            let store = self.credentials.clone();
-            return tokio::task::spawn_blocking(move || {
-                let saved = store
-                    .lock()
-                    .map_err(|_| "密码存储不可用")?
-                    .has(&profile.credential_key())
-                    .map_err(|_| "无法读取已保存密码状态")?;
-                Ok(json!({"saved":saved,"remember":!profile.skip_password_storage}))
-            })
-            .await
-            .map_err(|_| "密码存储不可用")?;
-        }
+        let command = match command {
+            Command::GetServerCredentialStatus { id } => {
+                let profile = current
+                    .iter()
+                    .find(|s| s.id == id)
+                    .ok_or("服务器书签不存在")?
+                    .clone();
+                let store = self.credentials.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let saved = store
+                        .lock()
+                        .map_err(|_| "密码存储不可用")?
+                        .has(&profile.credential_key())
+                        .map_err(|_| "无法读取已保存密码状态")?;
+                    Ok(Reply::CredentialStatus(model::CredentialStatus {
+                        saved,
+                        remember: !profile.skip_password_storage,
+                    }))
+                })
+                .await
+                .map_err(|_| "密码存储不可用")?;
+            }
+            command => command,
+        };
         let connection = self.connection_operation.lock().await;
         let active_profile = {
             let state = self.life.state.borrow();
@@ -1217,10 +1202,11 @@ impl App {
         let mut changed_profile = None;
         let mut delete = None;
         let mut save_password = None;
-        match method {
-            "SaveServer" => {
-                let mut profile: config::ServerProfile =
-                    serde_json::from_value(p["profile"].clone()).map_err(|_| "服务器信息无效")?;
+        match command {
+            Command::SaveServer {
+                mut profile,
+                password,
+            } => {
                 profile = profile.normalized();
                 profile.validate().map_err(str::to_owned)?;
                 if profile.id.is_empty() {
@@ -1229,11 +1215,6 @@ impl App {
                 if active_profile.as_deref() == Some(profile.id.as_str()) {
                     return Err("请退出服务器后编辑".into());
                 }
-                let password = match p.get_mut("password").map(Value::take) {
-                    Some(Value::String(value)) => Zeroizing::new(value),
-                    None | Some(Value::Null) => Zeroizing::new(String::new()),
-                    _ => return Err("服务器密码无效".into()),
-                };
                 if !password.is_empty() {
                     if password.len() < 8
                         || password.len() > 1024
@@ -1268,7 +1249,7 @@ impl App {
                     next.push(profile);
                 }
             }
-            "DeleteServer" => {
+            Command::DeleteServer { id } => {
                 if active_profile.as_deref() == Some(id.as_str()) {
                     return Err("请退出服务器后删除".into());
                 }
@@ -1280,7 +1261,7 @@ impl App {
                 next.retain(|s| s.id != id);
                 changed_profile = Some(id);
             }
-            "ForgetServerPassword" => {
+            Command::ForgetServerPassword { id } => {
                 let profile = next
                     .iter_mut()
                     .find(|s| s.id == id)
@@ -1385,7 +1366,7 @@ impl App {
         password: Zeroizing<String>,
         remember: bool,
         saved: bool,
-    ) -> Result<Value> {
+    ) -> Result<Reply> {
         let already_connecting = {
             let state = self.life.state.borrow();
             state.profile.as_ref().is_some_and(|p| p.id == id)
@@ -1606,12 +1587,17 @@ mod tests {
                 ..Default::default()
             };
             handle
-                .request("SaveServer", json!({"profile":profile}))
+                .request(Command::SaveServer {
+                    profile: profile.clone(),
+                    password: Default::default(),
+                })
                 .await
                 .unwrap();
             let store = config::ProfileStore::new(directory.path().join("servers.json"));
             let error = handle
-                .request("DeleteServer", json!({"id":profile.id}))
+                .request(Command::DeleteServer {
+                    id: profile.id.clone(),
+                })
                 .await
                 .unwrap_err();
             assert!(error.starts_with(message), "{error}");
@@ -1623,10 +1609,12 @@ mod tests {
             );
             *failure.lock().unwrap() = None;
             let result = handle
-                .request("DeleteServer", json!({"id":profile.id}))
+                .request(Command::DeleteServer {
+                    id: profile.id.clone(),
+                })
                 .await
                 .unwrap();
-            assert!(result["servers"].as_array().unwrap().is_empty());
+            assert!(result.into_workspace().unwrap().servers.is_empty());
             assert!(store.load().unwrap().is_empty());
             assert!(handle.view.borrow().workspace.servers.is_empty());
             core.close().await;
@@ -1642,15 +1630,29 @@ mod tests {
         (directory, core)
     }
     #[tokio::test]
+    async fn workspace_query_reuses_published_snapshot() {
+        let (_directory, core) = test_core().await;
+        let workspace = core
+            .handle
+            .request(Command::GetWorkspace)
+            .await
+            .unwrap()
+            .into_workspace()
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &workspace,
+            &core.handle.view.borrow().workspace
+        ));
+        core.close().await;
+    }
+    #[tokio::test]
     async fn capabilities_advertise_only_available_audio_processors() {
         let (_directory, core) = test_core().await;
-        let capabilities: model::Capabilities = serde_json::from_value(
-            core.handle
-                .request("GetCapabilities", json!({}))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let Reply::Capabilities(capabilities) =
+            core.handle.request(Command::GetCapabilities).await.unwrap()
+        else {
+            panic!("expected capabilities")
+        };
         // Core is only compiled with native audio; optional libraries may be absent.
         assert!(capabilities.voice);
         for (phase, name) in [
@@ -1675,14 +1677,11 @@ mod tests {
         let (_directory, core) = test_core().await;
         let handle = core.handle.clone();
         handle
-            .request(
-                "ConfigureMicrophoneTest",
-                json!(audio::Config {
-                    enabled: true,
-                    muted: false,
-                    ..Default::default()
-                }),
-            )
+            .request(Command::ConfigureMicrophoneTest(audio::Config {
+                enabled: true,
+                muted: false,
+                ..Default::default()
+            }))
             .await
             .unwrap();
         let started = handle.view.borrow().microphone_test.clone();
@@ -1692,11 +1691,12 @@ mod tests {
             ..Default::default()
         });
         let stopped = handle
-            .request("ConfigureMicrophoneTest", json!({"enabled":false}))
+            .request(Command::ConfigureMicrophoneTest(audio::Config::default()))
             .await
             .unwrap();
-        assert_eq!(stopped["enabled"], false);
-        assert_eq!(json!(handle.view.borrow().microphone_test), stopped);
+        let stopped = stopped.into_voice().unwrap();
+        assert!(!stopped.enabled);
+        assert_eq!(handle.view.borrow().microphone_test, stopped);
         assert!(!started.muted);
         assert!(handle.view.borrow().microphone_test.operation > started.operation);
         assert!(handle.app.audio.state.borrow().config.enabled);
@@ -1724,11 +1724,8 @@ mod tests {
             );
         tokio::task::yield_now().await;
         let handle = core.handle.clone();
-        let gain = tokio::spawn(async move {
-            handle
-                .request("SetInputGain", json!({"inputGain":125}))
-                .await
-        });
+        let gain =
+            tokio::spawn(async move { handle.request(Command::SetInputGain { gain: 125 }).await });
         tokio::task::yield_now().await;
         drop(guard);
         mute.await.unwrap().unwrap();
@@ -1749,7 +1746,7 @@ mod tests {
             ..Default::default()
         };
         handle
-            .request("ConfigureMicrophoneTest", json!(monitor.clone()))
+            .request(Command::ConfigureMicrophoneTest(monitor.clone()))
             .await
             .unwrap();
         assert!(app.audio.state.borrow().active);
@@ -1765,7 +1762,7 @@ mod tests {
         };
         assert!(
             handle
-                .request("ConfigureMicrophoneTest", json!({"enabled":false}))
+                .request(Command::ConfigureMicrophoneTest(audio::Config::default()))
                 .await
                 .is_err()
         );
@@ -1773,19 +1770,22 @@ mod tests {
         assert!(app.audio.state.borrow().active);
         app.lock().monitor_restore = Some(audio::Config::default());
         handle
-            .request("ConfigureMicrophoneTest", json!({"enabled":false}))
+            .request(Command::ConfigureMicrophoneTest(audio::Config::default()))
             .await
             .unwrap();
         assert!(!app.audio.state.borrow().active);
         assert!(app.lock().monitor_restore.is_none());
         handle
-            .request("ConfigureMicrophoneTest", json!(monitor))
+            .request(Command::ConfigureMicrophoneTest(monitor))
             .await
             .unwrap();
         let permits = app.slots.clone().acquire_many_owned(8).await.unwrap();
-        assert!(handle.request("GetWorkspace", json!({})).await.is_err());
+        assert!(handle.request(Command::GetWorkspace).await.is_err());
         handle
-            .request("PrepareShutdown", json!({"notificationEnabled":false}))
+            .request(Command::PrepareShutdown {
+                notification_enabled: false,
+                notification_volume: 0,
+            })
             .await
             .unwrap();
         assert!(!app.audio.state.borrow().active);
@@ -1794,7 +1794,10 @@ mod tests {
         drop(permits);
         assert!(
             handle
-                .request("PlayNotification", json!({"kind":"connected","volume":0}))
+                .request(Command::PlayNotification {
+                    kind: "connected".into(),
+                    volume: 0
+                })
                 .await
                 .is_err()
         );

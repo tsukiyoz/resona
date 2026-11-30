@@ -52,8 +52,8 @@ impl ResonaApp {
         }
     }
 
-    pub(super) fn apply_voice(&mut self, value: Value) -> bool {
-        match serde_json::from_value::<VoiceState>(value) {
+    pub(super) fn apply_voice_reply(&mut self, reply: Reply) -> bool {
+        match reply.into_voice() {
             Ok(voice) => self.apply_voice_snapshot(voice),
             Err(error) => {
                 self.error = format!("核心语音状态格式无效：{error}");
@@ -79,16 +79,6 @@ impl ResonaApp {
         repaint
     }
 
-    pub(super) fn apply_microphone_test(&mut self, value: Value, active: bool) -> bool {
-        match serde_json::from_value::<VoiceState>(value) {
-            Ok(value) => self.apply_microphone_snapshot(value, active),
-            Err(error) => {
-                self.error = format!("无法读取麦克风测试状态：{error}");
-                true
-            }
-        }
-    }
-
     pub(super) fn apply_microphone_snapshot(&mut self, value: VoiceState, active: bool) -> bool {
         voice_state_current(&value, &self.microphone_test)
             && replace_voice_state(
@@ -108,11 +98,7 @@ impl ResonaApp {
             return;
         }
         self.ptt_pressed = pressed;
-        self.request(
-            "SetPushToTalk",
-            json!({"pressed": pressed}),
-            Pending::PushToTalk,
-        );
+        self.request(Command::SetPushToTalk { pressed }, Pending::PushToTalk);
         cx.notify();
     }
 
@@ -137,7 +123,9 @@ impl ResonaApp {
                 | Pending::Connect(_, _, _) => true,
                 Pending::Workspace(method) => matches!(
                     *method,
-                    "SelectChannel" | "DisconnectServer" | "LeavePreview" | "OpenPreview"
+                    WorkspaceAction::SelectChannel
+                        | WorkspaceAction::DisconnectServer
+                        | WorkspaceAction::Preview
                 ),
                 _ => false,
             })
@@ -150,8 +138,7 @@ impl ResonaApp {
         let mut config = VoiceState::default();
         self.apply_audio_preferences(&mut config);
         self.request(
-            "SetVoicePreferences",
-            voice_params(&config),
+            Command::SetVoicePreferences(voice_config(&config)),
             Pending::VoicePreferences {
                 connect,
                 session: self.workspace.session.id.clone(),
@@ -203,10 +190,10 @@ impl ResonaApp {
             self.set_push_to_talk(false, cx);
         }
         if next.deafened && !self.voice.deafened {
-            self.request("StopNotifications", json!({}), Pending::Notification);
+            self.request(Command::StopNotifications, Pending::Notification);
         }
         self.voice_target = Some(next.clone());
-        self.request("ConfigureVoice", voice_params(&next), Pending::Voice);
+        self.request(Command::ConfigureVoice(voice_config(&next)), Pending::Voice);
         cx.notify();
     }
 
@@ -233,8 +220,10 @@ impl ResonaApp {
         };
         let volume = step.map_or(200, |step| step_playback_volume(current, step));
         self.request(
-            "SetOutputGain",
-            json!({"sessionID":self.workspace.session.id, "volume": volume}),
+            Command::SetOutputGain {
+                session: self.workspace.session.id.clone(),
+                volume,
+            },
             Pending::OutputGain(self.workspace.session.id.clone()),
         );
         cx.notify();
@@ -308,10 +297,11 @@ impl ResonaApp {
             .map(|u| u.nickname.clone())
             .unwrap_or_else(|| "Resona".into());
         let mode = self.workspace.session.mode.as_str();
-        let method = if mode == "preview" {
-            "LeavePreview"
+        let preview = mode == "preview";
+        let method = if preview {
+            WorkspaceAction::Preview
         } else {
-            "DisconnectServer"
+            WorkspaceAction::DisconnectServer
         };
         div()
             .h(px(72.))
@@ -513,7 +503,14 @@ impl ResonaApp {
                                 let entity = view.clone();
                                 move |_, _, cx| {
                                     entity.update(cx, |this, cx| {
-                                        this.request(method, json!({}), Pending::Workspace(method));
+                                        this.request(
+                                            if preview {
+                                                Command::LeavePreview
+                                            } else {
+                                                Command::DisconnectServer
+                                            },
+                                            Pending::Workspace(method),
+                                        );
                                         cx.notify();
                                     });
                                 }
@@ -598,7 +595,7 @@ impl ResonaApp {
                         let opening = this.device_menu != Some(menu);
                         this.device_menu = if opening { Some(menu) } else { None };
                         if opening {
-                            this.request("GetAudioDevices", json!({}), Pending::Devices);
+                            this.request(Command::GetAudioDevices, Pending::Devices);
                         }
                         cx.notify();
                     });
@@ -625,15 +622,8 @@ impl ResonaApp {
     }
 }
 
-pub(super) fn voice_params(voice: &VoiceState) -> Value {
-    json!({
-        "enabled": voice.enabled, "muted": voice.muted, "deafened": voice.deafened,
-        "autoUnmuteOnConnect": voice.auto_unmute_on_connect,
-        "inputDeviceID": voice.input_device_id, "outputDeviceID": voice.output_device_id,
-        "volume": voice.volume, "inputGain": voice.input_gain, "activationMode": voice.activation_mode,
-        "vadThresholdDB": voice.vad_threshold_db, "processing": voice.processing,
-        "ducking": voice.ducking,
-    })
+pub(super) fn voice_config(voice: &VoiceState) -> audio::Config {
+    voice.into()
 }
 
 pub(super) fn voice_state_current(next: &VoiceState, current: &VoiceState) -> bool {
@@ -829,7 +819,8 @@ mod tests {
             ducking: true,
             ..VoiceState::default()
         };
-        let params = voice_params(&voice);
+        let config = voice_config(&voice);
+        let params = serde_json::to_value(config).unwrap();
         assert_eq!(params["muted"], true);
         assert_eq!(params["enabled"], false);
         assert_eq!(params["vadThresholdDB"], -32);

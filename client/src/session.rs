@@ -173,7 +173,7 @@ pub enum Command {
         channels: bool,
         members: bool,
     },
-    ClaimOwner(String),
+    ClaimOwner(Zeroizing<String>),
     CreateChannel {
         name: String,
         description: String,
@@ -379,7 +379,7 @@ impl Command {
                     Kind::ClaimOwner,
                     id,
                     &pb::ClaimOwner {
-                        token: token.clone(),
+                        token: token.as_str().to_owned(),
                     },
                 )
             }

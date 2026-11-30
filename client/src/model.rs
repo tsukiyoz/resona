@@ -325,6 +325,42 @@ impl From<&crate::audio::State> for VoiceState {
     }
 }
 
+#[cfg(feature = "audio")]
+impl From<&VoiceState> for crate::audio::Config {
+    fn from(voice: &VoiceState) -> Self {
+        use crate::audio::{Params, Processing, Spec};
+        let processor = |spec: &ProcessorSpec| Spec {
+            name: spec.name.clone(),
+            backend: spec.backend.clone(),
+            params: Params {
+                level: spec.params.level,
+                tail_ms: spec.params.tail_ms,
+                residual: spec.params.residual,
+                target: spec.params.target,
+                max_gain_db: spec.params.max_gain_db,
+                headroom_db: spec.params.headroom_db,
+            },
+        };
+        Self {
+            auto_unmute_on_connect: voice.auto_unmute_on_connect,
+            enabled: voice.enabled,
+            muted: voice.muted,
+            deafened: voice.deafened,
+            input_device_id: voice.input_device_id.clone(),
+            output_device_id: voice.output_device_id.clone(),
+            volume: i32::from(voice.volume),
+            input_gain: i32::from(voice.input_gain),
+            activation_mode: voice.activation_mode.clone(),
+            vad_threshold_db: voice.vad_threshold_db,
+            processing: Processing {
+                preprocess: voice.processing.preprocess.each_ref().map(processor),
+                postprocess: voice.processing.postprocess.each_ref().map(processor),
+            },
+            ducking: voice.ducking,
+        }
+    }
+}
+
 #[cfg(all(test, feature = "audio"))]
 #[test]
 fn typed_voice_snapshot_matches_existing_deserialization() {

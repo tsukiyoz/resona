@@ -253,9 +253,38 @@ impl ResonaApp {
         } else {
             0
         };
-        self.request(if delete { "DeleteChannel" } else if id.is_empty() { "CreateChannel" } else { "UpdateChannel" },
-            json!({"sessionID": session, "channelID": id, "name": name, "description": description, "bitrate": bitrate, "adminOnly": self.channel_admin_only}),
-            Pending::ChannelMutation { session, revision: self.channel_revision });
+        let command = if delete {
+            Command::DeleteChannel {
+                session: session.clone(),
+                id,
+            }
+        } else {
+            let settings = ChannelSettings {
+                name,
+                description,
+                bitrate,
+                admin_only: self.channel_admin_only,
+            };
+            if id.is_empty() {
+                Command::CreateChannel {
+                    session: session.clone(),
+                    settings,
+                }
+            } else {
+                Command::UpdateChannel {
+                    session: session.clone(),
+                    id,
+                    settings,
+                }
+            }
+        };
+        self.request(
+            command,
+            Pending::ChannelMutation {
+                session,
+                revision: self.channel_revision,
+            },
+        );
         cx.notify();
     }
 
@@ -308,8 +337,10 @@ impl ResonaApp {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.ownership_error.clear();
         self.request(
-            "ClaimServerOwner",
-            json!({"sessionID": session, "token": token}),
+            Command::ClaimServerOwner {
+                session: session.clone(),
+                token: token.into(),
+            },
             Pending::ClaimOwner {
                 session,
                 revision: self.ownership_revision,
@@ -446,8 +477,10 @@ impl ResonaApp {
             .to_string();
         self.server_error.clear();
         self.request(
-            "SaveServer",
-            json!({"profile": profile, "password": password}),
+            Command::SaveServer {
+                profile,
+                password: password.into(),
+            },
             Pending::SaveServer(self.server_form_revision),
         );
         cx.notify();
@@ -464,8 +497,11 @@ impl ResonaApp {
         let password = self.password_input.read(cx).unmask_value().to_string();
         let remember = self.remember_password && self.capabilities.secure_password_storage;
         self.request(
-            "ConnectServerWithPassword",
-            json!({"id": server_id, "password": password, "remember": remember}),
+            Command::ConnectServerWithPassword {
+                id: server_id.clone(),
+                password: password.into(),
+                remember,
+            },
             Pending::Connect(server_id, true, self.connect_revision),
         );
         cx.notify();
@@ -531,7 +567,11 @@ impl ResonaApp {
                                         .on_click(move |_, window, cx| {
                                             confirm.update(cx, |this, cx| {
                                                 this.close_modal(window, cx);
-                                                this.moderate_user(target.clone(), "kick", "", cx);
+                                                this.moderate_user(
+                                                    target.clone(),
+                                                    Moderation::Kick,
+                                                    cx,
+                                                );
                                             });
                                         }),
                                 ),
@@ -972,9 +1012,12 @@ impl ResonaApp {
                                         move |_, _, cx| {
                                             entity.update(cx, |this, cx| {
                                                 this.request(
-                                                    "ForgetServerPassword",
-                                                    json!({"id": id.clone()}),
-                                                    Pending::Workspace("ForgetServerPassword"),
+                                                    Command::ForgetServerPassword {
+                                                        id: id.clone(),
+                                                    },
+                                                    Pending::Workspace(
+                                                        WorkspaceAction::ForgetServerPassword,
+                                                    ),
                                                 );
                                                 cx.notify();
                                             })
@@ -1087,8 +1130,9 @@ impl ResonaApp {
                                         entity.update(cx, |this, cx| {
                                             this.server_error.clear();
                                             this.request(
-                                                "DeleteServer",
-                                                json!({"id": server_id.clone()}),
+                                                Command::DeleteServer {
+                                                    id: server_id.clone(),
+                                                },
                                                 Pending::DeleteServer(server_id.clone()),
                                             );
                                             cx.notify();

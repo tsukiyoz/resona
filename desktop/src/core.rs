@@ -1,13 +1,11 @@
 use anyhow::{Result, anyhow};
 use async_channel::{Receiver, Sender};
 use resona_client::{
-    core::{Core, NotificationView, Options, ResourceView, View},
+    core::{Command, Core, Intent, NotificationView, Options, Reply, ResourceView, View},
     model::{VoiceState, Workspace},
     noise::CancellationToken,
     updates,
 };
-use serde::Serialize;
-use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     sync::{
@@ -22,7 +20,7 @@ use std::{
 pub enum Incoming {
     Response {
         id: u64,
-        result: Result<Value, String>,
+        result: Result<Reply, String>,
     },
     Workspace(Arc<Workspace>),
     ResourceSync(ResourceView),
@@ -35,8 +33,7 @@ pub enum Incoming {
 }
 struct Request {
     id: u64,
-    method: String,
-    params: Value,
+    command: Command,
     intent: Option<u64>,
 }
 #[derive(Default)]
@@ -45,26 +42,23 @@ struct Intents {
     ptt: AtomicU64,
 }
 impl Intents {
-    fn counter(&self, method: &str) -> Option<&AtomicU64> {
-        match method {
-            "ConnectSavedServer"
-            | "ConnectServerWithPassword"
-            | "RetryConnection"
-            | "DisconnectServer" => Some(&self.connection),
-            "SetPushToTalk" => Some(&self.ptt),
-            _ => None,
+    fn counter(&self, intent: Intent) -> Option<&AtomicU64> {
+        match intent {
+            Intent::Connection => Some(&self.connection),
+            Intent::PushToTalk => Some(&self.ptt),
+            Intent::None | Intent::Shutdown => None,
         }
     }
-    fn register(&self, method: &str) -> Option<u64> {
-        if matches!(method, "PrepareShutdown" | "Shutdown") {
+    fn register(&self, intent: Intent) -> Option<u64> {
+        if intent == Intent::Shutdown {
             self.connection.fetch_add(1, Ordering::AcqRel);
             self.ptt.fetch_add(1, Ordering::AcqRel);
         }
-        self.counter(method)
+        self.counter(intent)
             .map(|counter| counter.fetch_add(1, Ordering::AcqRel) + 1)
     }
     fn current(&self, request: &Request) -> bool {
-        self.counter(&request.method)
+        self.counter(request.command.intent())
             .is_none_or(|counter| request.intent == Some(counter.load(Ordering::Acquire)))
     }
 }
@@ -80,7 +74,7 @@ impl Drop for Runtime {
         self.cancel.cancel();
     }
 }
-type Waiters = Arc<Mutex<HashMap<u64, Sender<Result<Value, String>>>>>;
+type Waiters = Arc<Mutex<HashMap<u64, Sender<Result<Reply, String>>>>>;
 #[derive(Clone)]
 pub struct CoreClient {
     runtime: Arc<Runtime>,
@@ -122,12 +116,17 @@ impl CoreClient {
                         let Some(request)=request else{break;};
                         let handle=handle.clone();let output=tx.clone();let waiters=replies.clone();let closing=closing.clone();let stop=token.clone();let latest=latest.clone();let staged=install.clone();
                         jobs.spawn(async move{
-                            let result=if request.method == "InstallUpdate" {
-                                handle.prepare_update().await.map(|update| {
-                                    *staged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(update);
-                                    json!(true)
+                            let result = if latest.current(&request) {
+                                handle.request(request.command).await.map(|reply| match reply {
+                                    Reply::PreparedUpdate(update) => {
+                                        *staged.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(update);
+                                        Reply::Done
+                                    }
+                                    reply => reply,
                                 })
-                            } else if latest.current(&request){handle.request(&request.method,request.params).await}else{Err("操作已被后续操作取消".into())};
+                            } else {
+                                Err("操作已被后续操作取消".into())
+                            };
                             let waiter=waiters.lock().ok().and_then(|mut w|w.remove(&request.id));
                             if let Some(waiter)=waiter{let _=waiter.try_send(result);}
                             else if !closing.load(Ordering::Acquire){tokio::select!{biased;_=stop.cancelled()=>{},_=output.send(Incoming::Response{id:request.id,result})=>{}}}
@@ -174,14 +173,9 @@ impl CoreClient {
             incoming,
         ))
     }
-    pub fn request<T: Serialize>(&self, method: &str, params: T) -> Result<u64> {
+    pub fn request(&self, command: Command) -> Result<u64> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let params = serde_json::to_value(params)?;
-        let priority = matches!(
-            method,
-            "PrepareShutdown" | "Shutdown" | "DisconnectServer" | "StopNotifications"
-        ) || (method == "SetPushToTalk" && params["pressed"] == false);
-        let queue = if priority {
+        let queue = if command.urgent() {
             &self.runtime.urgent
         } else {
             &self.runtime.requests
@@ -196,9 +190,8 @@ impl CoreClient {
         }
         let request = Request {
             id,
-            method: method.into(),
-            params,
-            intent: self.runtime.intents.register(method),
+            intent: self.runtime.intents.register(command.intent()),
+            command,
         };
         queue
             .try_send(request)
@@ -211,21 +204,22 @@ impl CoreClient {
     pub async fn wait_closed(&self) {
         let _ = self.finished.recv().await;
     }
-    pub async fn prepare_shutdown(&self, enabled: bool, volume: u8) -> Result<Value> {
+    pub async fn prepare_shutdown(&self, enabled: bool, volume: u8) -> Result<()> {
         self.shutting_down.store(true, Ordering::Release);
         let (tx, rx) = async_channel::bounded(1);
         {
             let mut waiters = self.waiters.lock().map_err(|_| anyhow!("退出状态不可用"))?;
-            let id = self.request(
-                "PrepareShutdown",
-                json!({"notificationEnabled":enabled,"notificationVolume":volume}),
-            )?;
+            let id = self.request(Command::PrepareShutdown {
+                notification_enabled: enabled,
+                notification_volume: volume,
+            })?;
             waiters.insert(id, tx);
         }
         rx.recv()
             .await
             .map_err(|_| anyhow!("客户端在退出确认前关闭"))?
-            .map_err(|e| anyhow!(e))
+            .map_err(|e| anyhow!(e))?;
+        Ok(())
     }
 }
 fn field_equal(previous: &View, next: &View, field: usize) -> bool {
@@ -315,11 +309,11 @@ mod tests {
             shutting_down: Arc::new(AtomicBool::new(false)),
             finished: async_channel::bounded::<()>(1).1,
         };
-        core.request("GetWorkspace", json!({})).unwrap();
-        core.request("DisconnectServer", json!({})).unwrap();
+        core.request(Command::GetWorkspace).unwrap();
+        core.request(Command::DisconnectServer).unwrap();
         let generation = core.runtime.intents.connection.load(Ordering::Acquire);
         assert!(
-            core.request("ConnectSavedServer", json!({"id":"late"}))
+            core.request(Command::ConnectSavedServer { id: "late".into() })
                 .is_err()
         );
         assert_eq!(
@@ -331,19 +325,65 @@ mod tests {
     fn urgent_actions_invalidate_older_queued_intents() {
         let intents = Intents::default();
         for (first, last) in [
-            ("SetPushToTalk", "SetPushToTalk"),
-            ("ConnectSavedServer", "DisconnectServer"),
-            ("ConnectServerWithPassword", "PrepareShutdown"),
+            (
+                Command::SetPushToTalk { pressed: true },
+                Command::SetPushToTalk { pressed: false },
+            ),
+            (
+                Command::ConnectSavedServer {
+                    id: "fixture".into(),
+                },
+                Command::DisconnectServer,
+            ),
+            (
+                Command::RetryConnection {
+                    session: "fixture".into(),
+                },
+                Command::PrepareShutdown {
+                    notification_enabled: false,
+                    notification_volume: 60,
+                },
+            ),
         ] {
+            assert!(!first.urgent());
+            assert!(last.urgent());
             let queued = Request {
                 id: 1,
-                method: first.into(),
-                params: Value::Null,
-                intent: intents.register(first),
+                intent: intents.register(first.intent()),
+                command: first,
             };
             assert!(intents.current(&queued));
-            intents.register(last);
+            intents.register(last.intent());
             assert!(!intents.current(&queued));
+        }
+    }
+    #[test]
+    fn shutdown_invalidates_both_queued_intents() {
+        let intents = Intents::default();
+        for shutdown in [
+            Command::PrepareShutdown {
+                notification_enabled: false,
+                notification_volume: 60,
+            },
+            Command::Shutdown,
+        ] {
+            let [connect, press] = [
+                Command::ConnectServerWithPassword {
+                    id: "fixture".into(),
+                    password: Default::default(),
+                    remember: false,
+                },
+                Command::SetPushToTalk { pressed: true },
+            ]
+            .map(|command| Request {
+                id: 1,
+                intent: intents.register(command.intent()),
+                command,
+            });
+            assert!(intents.current(&connect) && intents.current(&press));
+            assert!(shutdown.urgent());
+            intents.register(shutdown.intent());
+            assert!(!intents.current(&connect) && !intents.current(&press));
         }
     }
     #[tokio::test]

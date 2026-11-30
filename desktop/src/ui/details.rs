@@ -71,15 +71,14 @@ impl ResonaApp {
     pub(super) fn moderate_user(
         &mut self,
         target: UserPlaybackTarget,
-        action: &str,
-        channel: &str,
+        action: Moderation,
         cx: &mut Context<Self>,
     ) {
         if self.closing
             || self.resources_blocked()
             || self.modal.is_some()
             || !can_moderate_user(&self.workspace, &target)
-            || (action == "move" && !can_move_user(&self.workspace, &target, channel))
+            || matches!(&action, Moderation::Move { channel } if !can_move_user(&self.workspace, &target, channel))
             || self
                 .pending_actions()
                 .any(|p| matches!(p, Pending::Moderation(_)))
@@ -87,7 +86,15 @@ impl ResonaApp {
             return;
         }
         self.error.clear();
-        self.request("ModerateMember", json!({"sessionID": target.session, "userID": target.user, "instance": target.instance, "action": action, "channelID": channel}), Pending::Moderation(target));
+        self.request(
+            Command::ModerateMember {
+                session: target.session.clone(),
+                user: target.user.clone(),
+                instance: target.instance.clone(),
+                action,
+            },
+            Pending::Moderation(target),
+        );
         cx.notify();
     }
 
@@ -100,7 +107,14 @@ impl ResonaApp {
         {
             return;
         }
-        self.request("PokeUser", json!({"sessionID": target.session, "userID": target.user, "instance": target.instance}), Pending::Poke(target));
+        self.request(
+            Command::PokeUser {
+                session: target.session.clone(),
+                user: target.user.clone(),
+                instance: target.instance.clone(),
+            },
+            Pending::Poke(target),
+        );
         cx.notify();
     }
 
@@ -175,11 +189,13 @@ impl ResonaApp {
             return;
         }
         self.request(
-            "SetUserPlayback",
-            json!({
-                "sessionID": target.session, "userID": target.user, "instance": target.instance,
-                "volume": volume, "muted": muted,
-            }),
+            Command::SetUserPlayback {
+                session: target.session.clone(),
+                user: target.user.clone(),
+                instance: target.instance.clone(),
+                volume,
+                muted,
+            },
             Pending::UserPlayback(target),
         );
         cx.notify();

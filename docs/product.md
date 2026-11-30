@@ -564,3 +564,14 @@ trusted main/tag builds; PKGs remain unsigned and not notarized.
 - Native Windows acceptance should include settings, menus, notices, focus
   outlines and selected/disabled controls at 800x900 and 760x600. macOS inspection
   does not establish Windows acceptance.
+
+## T3 desktop request and reply contracts
+
+- Connection success opens the selected server. Failed or cancelled attempts
+  leave the bookmark usable, and delayed results cannot restore the old view.
+- PTT release, disconnect and shutdown remain available under load. Delayed
+  replies cannot restore capture or update a channel or settings panel it has left.
+- Check bookmark save/edit, password rejection and retry, channel switch, chat,
+  settings Apply and app exit on macOS and Windows. Secrets stay in the system
+  credential store when remembered. Update installation still prepares the
+  installer before graceful exit and starts it only after core teardown.

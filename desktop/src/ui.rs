@@ -15,20 +15,17 @@ use self::details::{
 use self::modals::{Modal, delete_modal_matches};
 use self::sidebar::{ChannelDrag, PanelDrag, SidePanel, can_move_user};
 use self::voicebar::{
-    DeviceMenu, VoiceIcon, can_prepare_voice_preferences, user_is_speaking, voice_params,
+    DeviceMenu, VoiceIcon, can_prepare_voice_preferences, user_is_speaking, voice_config,
     voice_state_current,
 };
 use crate::{
     components::{self, speaking_indicator},
     core::{CoreClient, Incoming},
-    model::{
-        AudioDevice, Capabilities, CredentialStatus, ServerProfile, User, VoiceState, Workspace,
-    },
+    model::{AudioDevice, Capabilities, ServerProfile, User, VoiceState, Workspace},
     preferences::{Preferences, ThemePreference},
     presentation::{self, ResourceState, ServerPage, can_show_session_channels},
     theme::{self, Color, color},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use gpui_kit::component::{
@@ -43,6 +40,12 @@ use gpui_kit::{
     AnyElement, Context, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, img, prelude::*, px, rems, svg,
+};
+use resona_client::{
+    audio,
+    build_info::BuildInfo,
+    core::{ChannelSettings, Command, Moderation, Reply},
+    resources::Interest,
 };
 use resona_client::{
     model::{Notification, Session},
@@ -95,6 +98,38 @@ fn incoming_kind(incoming: &Incoming) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceAction {
+    GetWorkspace,
+    SelectChannel,
+    DisconnectServer,
+    Preview,
+    ForgetServerPassword,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateAction {
+    GetUpdateStatus,
+    CheckUpdate,
+    CancelUpdate,
+    GetUpdateRelease,
+    DownloadUpdate,
+    InstallUpdate,
+}
+
+impl From<UpdateAction> for Command {
+    fn from(action: UpdateAction) -> Self {
+        match action {
+            UpdateAction::GetUpdateStatus => Self::GetUpdateStatus,
+            UpdateAction::CheckUpdate => Self::CheckUpdate,
+            UpdateAction::CancelUpdate => Self::CancelUpdate,
+            UpdateAction::GetUpdateRelease => Self::GetUpdateRelease,
+            UpdateAction::DownloadUpdate => Self::DownloadUpdate,
+            UpdateAction::InstallUpdate => Self::InstallUpdate,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Pending {
     Moderation(UserPlaybackTarget),
@@ -102,7 +137,7 @@ enum Pending {
     Account(String, u64),
     ChatRetry(String, String, u32),
     ChatHistory(String, String, u32, u64),
-    Update(&'static str),
+    Update(UpdateAction),
     ExportDiagnostics,
     CoreInfo,
     ResourceInterest(u64),
@@ -117,7 +152,7 @@ enum Pending {
     },
     OutputGain(String),
     UserPlayback(UserPlaybackTarget),
-    Workspace(&'static str),
+    Workspace(WorkspaceAction),
     DeleteServer(String),
     SaveServer(u64),
     Credential(String, u64),
@@ -174,11 +209,10 @@ impl Pending {
                     | Self::SettingsApply(..)
                     | Self::SettingsStatus(..)
                     | Self::Workspace(
-                        "SelectChannel"
-                            | "DisconnectServer"
-                            | "OpenPreview"
-                            | "LeavePreview"
-                            | "ForgetServerPassword"
+                        WorkspaceAction::SelectChannel
+                            | WorkspaceAction::DisconnectServer
+                            | WorkspaceAction::Preview
+                            | WorkspaceAction::ForgetServerPassword
                     )
             )
     }
@@ -287,7 +321,7 @@ pub struct ResonaApp {
     settings_notice: String,
     settings_discard: bool,
     settings_reset_confirm: bool,
-    core_info: Option<Value>,
+    core_info: Option<BuildInfo>,
     diagnostic_error: String,
     build_info_error: String,
     update_status: updates::Status,
@@ -526,7 +560,7 @@ impl ResonaApp {
                         ),
                     );
                 }
-                let _ = core.request("Shutdown", json!({}));
+                let _ = core.request(Command::Shutdown);
                 core.finish_shutdown();
                 if updating {
                     // GPUI only awaits returned quit futures for 200ms. Finish
@@ -719,22 +753,16 @@ impl ResonaApp {
             Ok((core, rx)) => {
                 self.core = Some(core);
                 self.request(
-                    "GetWorkspace",
-                    json!({}),
-                    Pending::Workspace("GetWorkspace"),
+                    Command::GetWorkspace,
+                    Pending::Workspace(WorkspaceAction::GetWorkspace),
                 );
-                self.request("GetVoiceState", json!({}), Pending::VoiceSnapshot);
+                self.request(Command::GetVoiceState, Pending::VoiceSnapshot);
+                self.request(Command::GetMicrophoneTestState, Pending::MicrophoneSnapshot);
+                self.request(Command::GetAudioDevices, Pending::Devices);
+                self.request(Command::GetCapabilities, Pending::Capabilities);
                 self.request(
-                    "GetMicrophoneTestState",
-                    json!({}),
-                    Pending::MicrophoneSnapshot,
-                );
-                self.request("GetAudioDevices", json!({}), Pending::Devices);
-                self.request("GetCapabilities", json!({}), Pending::Capabilities);
-                self.request(
-                    "GetUpdateStatus",
-                    json!({}),
-                    Pending::Update("GetUpdateStatus"),
+                    Command::GetUpdateStatus,
+                    Pending::Update(UpdateAction::GetUpdateStatus),
                 );
                 self.store_voice_preferences(None);
                 cx.spawn_in(window, async move |view, cx| {
@@ -767,18 +795,20 @@ impl ResonaApp {
         }
     }
 
-    fn request(&mut self, method: &'static str, params: Value, pending: Pending) {
-        if self.closing && !matches!(method, "PrepareShutdown" | "Shutdown" | "SetPushToTalk") {
+    fn request(&mut self, command: Command, pending: Pending) {
+        if self.closing
+            && !matches!(
+                command,
+                Command::PrepareShutdown { .. } | Command::Shutdown | Command::SetPushToTalk { .. }
+            )
+        {
             return;
         }
         let result = self
             .core
             .as_ref()
             .ok_or_else(|| "应用尚未就绪，请重启应用".to_owned())
-            .and_then(|core| {
-                core.request(method, params)
-                    .map_err(|error| error.to_string())
-            });
+            .and_then(|core| core.request(command).map_err(|error| error.to_string()));
         match result {
             Ok(id) => {
                 let scope = match &pending {
@@ -788,7 +818,7 @@ impl ResonaApp {
                     Pending::Voice | Pending::VoiceSnapshot | Pending::PushToTalk => {
                         ReplyScope::Session(self.workspace.session.id.clone())
                     }
-                    Pending::Workspace(method) if *method != "GetWorkspace" => {
+                    Pending::Workspace(method) if *method != WorkspaceAction::GetWorkspace => {
                         ReplyScope::Session(self.workspace.session.id.clone())
                     }
                     Pending::MicrophoneTest | Pending::MicrophoneSnapshot => {
@@ -852,7 +882,7 @@ impl ResonaApp {
                 }
             }
             Pending::Update(method) => {
-                if method == "InstallUpdate" {
+                if method == UpdateAction::InstallUpdate {
                     self.updating = false;
                 }
                 self.update_notice = error;
@@ -1121,16 +1151,13 @@ impl ResonaApp {
                     }
                     (Some(Pending::ClaimOwner { session, revision }), result) => {
                         if self.ownership_matches(&session, revision) {
-                            match result.and_then(|value| {
-                                serde_json::from_value::<Workspace>(value)
-                                    .map_err(|error| error.to_string())
-                            }) {
+                            match result.and_then(Reply::into_workspace) {
                                 Ok(workspace) if workspace.session.id == session => {
                                     // Events can be newer than this reply; merge only ownership metadata.
                                     if workspace.session.server_role == "owner" {
                                         let session =
                                             &mut Arc::make_mut(&mut self.workspace).session;
-                                        session.server_role = workspace.session.server_role;
+                                        session.server_role = workspace.session.server_role.clone();
                                         session.can_claim_owner = false;
                                         self.ownership_error.clear();
                                         self.modal_focus.focus(window, cx);
@@ -1146,10 +1173,7 @@ impl ResonaApp {
                     }
                     (Some(Pending::UserPlayback(target)), result) => {
                         if target.session == self.workspace.session.id {
-                            match result.and_then(|value| {
-                                serde_json::from_value::<Workspace>(value)
-                                    .map_err(|error| error.to_string())
-                            }) {
+                            match result.and_then(Reply::into_workspace) {
                                 Ok(workspace) => {
                                     if workspace.session.id == target.session
                                         && let Some(updated) = workspace.users.iter().find(|u| {
@@ -1192,21 +1216,22 @@ impl ResonaApp {
                             self.server_error.clear();
                         }
                     }
-                    (Some(Pending::Credential(server_id, revision)), Ok(value)) => {
+                    (Some(Pending::Credential(server_id, revision)), Ok(reply)) => {
                         if revision != self.connect_revision || self.closing {
                             self.sync_hotkey(cx);
                             cx.notify();
                             return;
                         }
-                        match serde_json::from_value::<CredentialStatus>(value) {
+                        match reply.into_credential_status() {
                             Ok(status)
                                 if status.saved && self.capabilities.secure_password_storage =>
                             {
                                 self.remember_password =
                                     status.remember && self.capabilities.secure_password_storage;
                                 self.request(
-                                    "ConnectSavedServer",
-                                    json!({"id": server_id}),
+                                    Command::ConnectSavedServer {
+                                        id: server_id.clone(),
+                                    },
                                     Pending::Connect(server_id, false, revision),
                                 );
                             }
@@ -1234,7 +1259,7 @@ impl ResonaApp {
                         self.connect_error.clear();
                     }
                     (Some(Pending::Voice | Pending::VoiceSnapshot), Ok(value)) => {
-                        self.apply_voice(value);
+                        self.apply_voice_reply(value);
                     }
                     (Some(Pending::SettingsApply(session, revision)), result)
                         if self.settings_apply.as_ref().is_some_and(|(_, current, _)| {
@@ -1244,13 +1269,12 @@ impl ResonaApp {
                         }) =>
                     {
                         match result {
-                            Ok(value) => match serde_json::from_value::<VoiceState>(value) {
+                            Ok(value) => match value.into_voice() {
                                 Ok(voice) => {
                                     self.settings_operation =
                                         Some((voice.generation, voice.operation));
                                     self.request(
-                                        "GetVoiceState",
-                                        json!({}),
+                                        Command::GetVoiceState,
                                         Pending::SettingsStatus(session, revision),
                                     );
                                 }
@@ -1272,9 +1296,7 @@ impl ResonaApp {
                                 && revision == self.settings_revision
                         }) =>
                     {
-                        match result.and_then(|value| {
-                            serde_json::from_value::<VoiceState>(value).map_err(|e| e.to_string())
-                        }) {
+                        match result.and_then(Reply::into_voice) {
                             Ok(voice) => {
                                 if voice_state_current(&voice, &self.voice) {
                                     self.voice = voice;
@@ -1292,9 +1314,7 @@ impl ResonaApp {
                     (Some(Pending::SettingsApply(_, _) | Pending::SettingsStatus(_, _)), _) => {}
                     (Some(Pending::OutputGain(session)), result) => {
                         if session == self.workspace.session.id {
-                            match result.and_then(|v| {
-                                serde_json::from_value::<u16>(v).map_err(|e| e.to_string())
-                            }) {
+                            match result.and_then(Reply::into_gain) {
                                 Ok(volume) if volume <= 794 => {
                                     self.preferences.playback_volume = volume;
                                     self.voice.volume = volume;
@@ -1326,7 +1346,7 @@ impl ResonaApp {
                         {
                             match result {
                                 Ok(value) => {
-                                    self.apply_voice(value);
+                                    self.apply_voice_reply(value);
                                     if let Some(server_id) = connect
                                         && revision == self.connect_revision
                                         && !self.closing
@@ -1344,48 +1364,15 @@ impl ResonaApp {
                         }
                     }
                     (Some(Pending::PushToTalk), Ok(value)) => {
-                        self.apply_voice(value);
+                        self.apply_voice_reply(value);
                     }
-                    (Some(Pending::MicrophoneTest | Pending::MicrophoneSnapshot), Ok(value)) => {
-                        self.apply_microphone_test(value, window.is_window_active());
-                    }
-                    (Some(Pending::Icon { session, reference }), Ok(value)) => {
-                        let mut accepted = false;
-                        if session == self.workspace.session.id
-                            && value.get("ref").and_then(Value::as_str) == Some(&reference)
-                            && let Some(encoded) = value
-                                .get("dataURL")
-                                .and_then(Value::as_str)
-                                .and_then(|url| url.strip_prefix("data:image/png;base64,"))
-                            && encoded.len() <= 350_000
-                            && let Ok(bytes) = STANDARD.decode(encoded)
-                        {
-                            while self.icon_cache.len() >= 128
-                                || self.icon_sizes.values().sum::<usize>() + bytes.len()
-                                    > 8 * 1024 * 1024
-                            {
-                                if let Some(key) = self.icon_cache.keys().next().cloned() {
-                                    self.icon_cache.remove(&key);
-                                    self.icon_sizes.remove(&key);
-                                } else {
-                                    break;
-                                }
+                    (Some(Pending::MicrophoneTest | Pending::MicrophoneSnapshot), Ok(reply)) => {
+                        match reply.into_voice() {
+                            Ok(voice) => {
+                                self.apply_microphone_snapshot(voice, window.is_window_active());
                             }
-                            self.icon_sizes.insert(reference.clone(), bytes.len());
-                            self.icon_cache.insert(
-                                reference.clone(),
-                                Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-                            );
-                            accepted = true;
+                            Err(error) => self.error = format!("无法读取麦克风测试状态：{error}"),
                         }
-                        if !accepted && session == self.workspace.session.id {
-                            self.request_failed(
-                                Pending::Icon { session, reference },
-                                "图标资源格式无效".into(),
-                            );
-                        }
-                        let workspace = self.workspace.clone();
-                        self.update_icon_cache(&workspace);
                     }
                     (Some(Pending::Icon { session, reference }), Err(error)) => {
                         if session == self.workspace.session.id {
@@ -1400,37 +1387,38 @@ impl ResonaApp {
                     }
                     (Some(Pending::ExportDiagnostics), Ok(value)) => {
                         if !self.closing {
-                            if let Some(path) = value.as_str() {
-                                cx.reveal_path(std::path::Path::new(path));
+                            if let Reply::DiagnosticPath(path) = value {
+                                cx.reveal_path(&path);
                             } else {
                                 self.diagnostic_error = "诊断导出结果无效，请重试".into();
                             }
                         }
                     }
                     (Some(Pending::Update(method)), Ok(value)) => {
-                        if method == "GetUpdateStatus" {
-                            match serde_json::from_value(value) {
-                                Ok(status) => self.update_status = status,
-                                Err(error) => self.update_notice = format!("更新状态无效：{error}"),
+                        if method == UpdateAction::GetUpdateStatus {
+                            if let Reply::UpdateStatus(status) = value {
+                                self.update_status = status;
+                            } else {
+                                self.update_notice = "更新状态无效".into();
                             }
-                        } else if method == "InstallUpdate" && !self.closing {
+                        } else if method == UpdateAction::InstallUpdate && !self.closing {
                             self.updating = true;
                             self.begin_shutdown(window, cx);
-                        } else if method == "GetUpdateRelease" && !self.closing {
-                            if let Some(url) = value["url"].as_str() {
-                                cx.open_url(url);
+                        } else if method == UpdateAction::GetUpdateRelease && !self.closing {
+                            if let Reply::ReleasePage(url) = value {
+                                cx.open_url(&url);
                             } else {
                                 self.update_notice = "发布页地址不可用，请重新检查更新".into();
                             }
                         }
                     }
                     (Some(Pending::Update(method)), Err(error)) => {
-                        if method == "InstallUpdate" {
+                        if method == UpdateAction::InstallUpdate {
                             self.updating = false;
                         }
                         self.update_notice = error;
                     }
-                    (Some(Pending::CoreInfo), Ok(value)) => {
+                    (Some(Pending::CoreInfo), Ok(Reply::CoreInfo(value))) => {
                         self.core_info = Some(value);
                         self.build_info_error.clear();
                     }
@@ -1438,11 +1426,8 @@ impl ResonaApp {
                         self.core_info = None;
                         self.build_info_error = format!("无法读取应用构建信息：{error}");
                     }
-                    (Some(Pending::Devices), Ok(value)) => match serde_json::from_value(value) {
-                        Ok(devices) => self.devices = devices,
-                        Err(error) => self.error = format!("无法读取音频设备：{error}"),
-                    },
-                    (Some(Pending::Capabilities), Ok(value)) => {
+                    (Some(Pending::Devices), Ok(Reply::Devices(devices))) => self.devices = devices,
+                    (Some(Pending::Capabilities), Ok(Reply::Capabilities(value))) => {
                         if let Err(error) = self.update_capabilities(value) {
                             self.diagnostic_error = error;
                         }
@@ -1454,9 +1439,9 @@ impl ResonaApp {
                         self.request_failed(Pending::ExportDiagnostics, error)
                     }
                     (Some(Pending::Notification), Ok(_)) => {}
-                    (Some(Pending::Send(submitted)), Ok(value)) => {
-                        self.register_submitted_draft(&value, submitted);
-                        self.apply_workspace_reply(value, window, cx);
+                    (Some(Pending::Send(submitted)), Ok(Reply::Workspace(workspace))) => {
+                        self.register_submitted_draft(&workspace, submitted);
+                        self.apply_workspace(workspace, window, cx);
                     }
                     (Some(Pending::Connect(server_id, _, _)), Err(error)) => {
                         self.connect_error = error;
@@ -1487,6 +1472,9 @@ impl ResonaApp {
                         }
                     }
                     (Some(pending), Err(error)) => self.request_failed(pending, error),
+                    (Some(pending), Ok(_)) => {
+                        self.request_failed(pending, "客户端回执类型不匹配".into())
+                    }
                     (None, _) => {}
                 }
             }
@@ -1516,7 +1504,16 @@ impl ResonaApp {
         }
         self.resource_interest = Some(next);
         self.resource_generation = self.resource_generation.wrapping_add(1);
-        self.request("SetResourceInterest", json!({"active":active, "allChannels":all, "allMembers":all, "generation":self.resource_generation}), Pending::ResourceInterest(self.resource_generation));
+        self.request(
+            Command::SetResourceInterest(Interest {
+                active,
+                all_channels: all,
+                all_members: all,
+                generation: self.resource_generation,
+                retry: false,
+            }),
+            Pending::ResourceInterest(self.resource_generation),
+        );
     }
 
     fn resources_blocked(&self) -> bool {
@@ -1572,13 +1569,22 @@ impl ResonaApp {
         self.resource_generation = self.resource_generation.wrapping_add(1);
         self.resource_state = ResourceState::Syncing;
         self.resource_error.clear();
-        self.request("SetResourceInterest", json!({"active":active,"allChannels":all,"allMembers":all,"generation":self.resource_generation,"retry":true}), Pending::ResourceInterest(self.resource_generation));
+        self.request(
+            Command::SetResourceInterest(Interest {
+                active,
+                all_channels: all,
+                all_members: all,
+                generation: self.resource_generation,
+                retry: true,
+            }),
+            Pending::ResourceInterest(self.resource_generation),
+        );
         cx.notify();
     }
 
-    fn apply_workspace_reply(&mut self, value: Value, window: &mut Window, cx: &mut Context<Self>) {
-        match serde_json::from_value(value) {
-            Ok(workspace) => self.apply_workspace(Arc::new(workspace), window, cx),
+    fn apply_workspace_reply(&mut self, value: Reply, window: &mut Window, cx: &mut Context<Self>) {
+        match value.into_workspace() {
+            Ok(workspace) => self.apply_workspace(workspace, window, cx),
             Err(error) => self.error = format!("核心工作区格式无效：{error}"),
         }
     }
@@ -1753,7 +1759,7 @@ impl ResonaApp {
         let volume = self.preferences.notification_volume;
         cx.spawn(async move |_, _| {
             let _ = core.prepare_shutdown(enabled, volume).await;
-            let _ = core.request("Shutdown", json!({}));
+            let _ = core.request(Command::Shutdown);
             core.finish_shutdown();
         })
         .detach();
@@ -1892,8 +1898,7 @@ impl ResonaApp {
             self.icon_requested.insert(reference.clone());
             let session = workspace.session.id.clone();
             self.request(
-                "GetIconResource",
-                json!({"sessionID": session, "ref": reference}),
+                Command::GetIconResource,
                 Pending::Icon {
                     session,
                     reference: reference.clone(),
@@ -1956,8 +1961,10 @@ impl ResonaApp {
                 self.last_member_notification = Some(Instant::now());
             }
             self.request(
-                "PlayNotification",
-                json!({"kind": notification.kind, "volume": self.preferences.notification_volume}),
+                Command::PlayNotification {
+                    kind: notification.kind.clone(),
+                    volume: self.preferences.notification_volume,
+                },
                 Pending::Notification,
             );
         }
@@ -2020,9 +2027,7 @@ impl ResonaApp {
         .detach();
     }
 
-    fn update_capabilities(&mut self, value: Value) -> Result<(), String> {
-        let capabilities: Capabilities = serde_json::from_value(value)
-            .map_err(|error| format!("无法读取音频能力：{error}，请重启应用"))?;
+    fn update_capabilities(&mut self, capabilities: Capabilities) -> Result<(), String> {
         if capabilities.protocol_version != 1 {
             return Err(format!(
                 "不支持的应用接口版本：{}，请重启或重新安装应用",
@@ -2441,6 +2446,7 @@ fn message_status_color(status: &str) -> Color {
 #[cfg(test)]
 mod tests {
     use super::{DetailSelection, Workspace, visible_text_channel};
+    use super::{UpdateAction, WorkspaceAction};
 
     #[test]
     fn read_only_requests_do_not_block_unrelated_actions() {
@@ -2451,8 +2457,8 @@ mod tests {
             Pending::Devices,
             Pending::Capabilities,
             Pending::CoreInfo,
-            Pending::Workspace("GetWorkspace"),
-            Pending::Update("GetUpdateStatus"),
+            Pending::Workspace(WorkspaceAction::GetWorkspace),
+            Pending::Update(UpdateAction::GetUpdateStatus),
             Pending::ChatHistory("session".into(), "channel".into(), 1, 1),
         ] {
             assert!(!request.blocks(1));
@@ -2460,7 +2466,7 @@ mod tests {
         for request in [
             Pending::Voice,
             Pending::MicrophoneTest,
-            Pending::Workspace("SelectChannel"),
+            Pending::Workspace(WorkspaceAction::SelectChannel),
             Pending::SaveServer(1),
         ] {
             assert!(request.blocks(1));

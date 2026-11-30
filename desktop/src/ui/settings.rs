@@ -62,7 +62,7 @@ impl ResonaApp {
         }
         let mut expected = self.voice.clone();
         apply_preferences(desired, &mut expected);
-        if voice_params(&expected) != voice_params(&self.voice) {
+        if voice_config(&expected) != voice_config(&self.voice) {
             self.settings_apply = None;
             self.settings_notice = "设备配置未完整应用，请检查设备后重试".into();
             return;
@@ -177,8 +177,7 @@ impl ResonaApp {
         self.microphone_test.busy = true;
         self.microphone_revision = self.microphone_revision.wrapping_add(1);
         self.request(
-            "ConfigureMicrophoneTest",
-            voice_params(&config),
+            Command::ConfigureMicrophoneTest(voice_config(&config)),
             Pending::MicrophoneTest,
         );
         cx.notify();
@@ -194,7 +193,7 @@ impl ResonaApp {
         let mut after = VoiceState::default();
         apply_preferences(&self.preferences, &mut before);
         apply_preferences(&desired, &mut after);
-        voice_params(&before) != voice_params(&after)
+        voice_config(&before) != voice_config(&after)
     }
 
     fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -223,7 +222,7 @@ impl ResonaApp {
         let mut after = VoiceState::default();
         apply_preferences(&self.preferences, &mut before);
         apply_preferences(&desired, &mut after);
-        if voice_params(&before) == voice_params(&after) {
+        if voice_config(&before) == voice_config(&after) {
             self.commit_settings(desired, cx);
             cx.notify();
             return;
@@ -247,11 +246,10 @@ impl ResonaApp {
         self.set_push_to_talk(false, cx);
         self.request(
             if self.workspace.connected() {
-                "ConfigureVoice"
+                Command::ConfigureVoice(voice_config(&next))
             } else {
-                "SetVoicePreferences"
+                Command::SetVoicePreferences(voice_config(&next))
             },
-            voice_params(&next),
             Pending::SettingsApply(self.workspace.session.id.clone(), revision),
         );
         let session = self.workspace.session.id.clone();
@@ -268,7 +266,7 @@ impl ResonaApp {
                     if this.settings_operation.is_some()
                         && !this.pending_actions().any(|p| matches!(p, Pending::SettingsStatus(_, pending_revision) if *pending_revision == revision))
                     {
-                        this.request("GetVoiceState", json!({}), Pending::SettingsStatus(session.clone(), revision));
+                        this.request(Command::GetVoiceState, Pending::SettingsStatus(session.clone(), revision));
                     }
                     true
                 }).unwrap_or(false);
@@ -292,7 +290,7 @@ impl ResonaApp {
         apply_preferences(&next, &mut after);
         let entry_changed = before.auto_unmute_on_connect != after.auto_unmute_on_connect;
         before.auto_unmute_on_connect = after.auto_unmute_on_connect;
-        let audio_changed = voice_params(&before) != voice_params(&after);
+        let audio_changed = voice_config(&before) != voice_config(&after);
         let hotkey_changed = self.preferences.activation_mode != next.activation_mode
             || self.preferences.global_push_to_talk != next.global_push_to_talk
             || self.preferences.push_to_talk_shortcut != next.push_to_talk_shortcut;
@@ -319,7 +317,7 @@ impl ResonaApp {
             self.clear_hotkey(cx);
         }
         if stop_notifications && self.core.is_some() {
-            self.request("StopNotifications", json!({}), Pending::Notification);
+            self.request(Command::StopNotifications, Pending::Notification);
         }
         self.save_preferences_with_notice(Some(self.settings_notice.clone()), cx);
     }
@@ -413,7 +411,7 @@ impl ResonaApp {
                 _ => "尚未检查更新".into(),
             }
         };
-        let button = |id, label, method: &'static str| {
+        let button = |id, label, method: UpdateAction| {
             let entity = view.clone();
             Button::new(id)
                 .label(label)
@@ -423,33 +421,40 @@ impl ResonaApp {
                     entity.update(cx, |this, cx| {
                         this.update_notice.clear();
                         this.update_confirm = false;
-                        if method == "InstallUpdate" {
+                        if method == UpdateAction::InstallUpdate {
                             this.updating = true;
                         }
-                        this.request(method, json!({}), Pending::Update(method));
+                        this.request(method.into(), Pending::Update(method));
                         cx.notify();
                     });
                 })
         };
         let mut controls = div().flex().flex_wrap().gap_2().child(
-            button("check-update", "检查更新", "CheckUpdate")
+            button("check-update", "检查更新", UpdateAction::CheckUpdate)
                 .disabled(!configured || busy || self.core.is_none()),
         );
         if self.update_status.can_open_release {
             controls = controls.child(
-                button("open-update-release", "打开发布页", "GetUpdateRelease")
-                    .icon(IconName::ExternalLink)
-                    .disabled(busy || self.core.is_none()),
+                button(
+                    "open-update-release",
+                    "打开发布页",
+                    UpdateAction::GetUpdateRelease,
+                )
+                .icon(IconName::ExternalLink)
+                .disabled(busy || self.core.is_none()),
             );
         }
         if self.update_status.can_download {
-            controls = controls
-                .child(button("download-update", "下载更新", "DownloadUpdate").disabled(busy));
+            controls = controls.child(
+                button("download-update", "下载更新", UpdateAction::DownloadUpdate).disabled(busy),
+            );
         }
         if self.update_status.can_install {
             if self.update_confirm {
-                controls = controls
-                    .child(button("install-update", "确认重启", "InstallUpdate").disabled(busy));
+                controls = controls.child(
+                    button("install-update", "确认重启", UpdateAction::InstallUpdate)
+                        .disabled(busy),
+                );
                 let entity = view.clone();
                 controls = controls.child(
                     Button::new("keep-update")
@@ -481,8 +486,9 @@ impl ResonaApp {
             }
         }
         if matches!(state, "checking" | "downloading") {
-            controls =
-                controls.child(button("cancel-update", "取消", "CancelUpdate").disabled(pending));
+            controls = controls.child(
+                button("cancel-update", "取消", UpdateAction::CancelUpdate).disabled(pending),
+            );
         }
         div()
             .w_full()
@@ -1331,15 +1337,13 @@ impl ResonaApp {
             cx.notify();
             return;
         }
-        let params = json!({"sessionID":self.workspace.session.id, "action":command.action,
-            "username":command.username, "password":command.password.as_str(),
-            "newPassword":command.new_password.as_str(), "token":command.token.as_str(),
-            "nickname":command.nickname});
         self.clear_account_secrets(window, cx);
         self.account_notice.clear();
         self.request(
-            "AccountCommand",
-            params,
+            Command::Account {
+                session: self.workspace.session.id.clone(),
+                request: command,
+            },
             Pending::Account(self.workspace.session.id.clone(), self.account_revision),
         );
         cx.notify();
@@ -1383,15 +1387,28 @@ impl ResonaApp {
                     ("member_joined", "成员加入"),
                     ("member_left", "成员离开"),
                     ("poke", "戳一下"),
-                ].into_iter().map(|(kind, label)| {
+                ]
+                .into_iter()
+                .map(|(kind, label)| {
                     let entity = entity.clone();
-                    Button::new(SharedString::from(format!("preview-{kind}"))).label(label).outline().disabled(self.core.is_none() || self.voice.deafened).on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.request("PlayNotification", json!({"kind": kind, "volume": this.editing_preferences().notification_volume}), Pending::Notification);
-                            cx.notify();
-                        });
-                    })
-                }).collect::<Vec<_>>();
+                    Button::new(SharedString::from(format!("preview-{kind}")))
+                        .label(label)
+                        .outline()
+                        .disabled(self.core.is_none() || self.voice.deafened)
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.request(
+                                    Command::PlayNotification {
+                                        kind: kind.into(),
+                                        volume: this.editing_preferences().notification_volume,
+                                    },
+                                    Pending::Notification,
+                                );
+                                cx.notify();
+                            });
+                        })
+                })
+                .collect::<Vec<_>>();
                 div()
                     .w_full()
                     .min_w_0()
@@ -1896,8 +1913,7 @@ impl ResonaApp {
                                     entity.update(cx, |this, cx| {
                                         this.diagnostic_error.clear();
                                         this.request(
-                                            "ExportDiagnostics",
-                                            json!({}),
+                                            Command::ExportDiagnostics,
                                             Pending::ExportDiagnostics,
                                         );
                                         cx.notify();
@@ -1911,11 +1927,8 @@ impl ResonaApp {
             }
             Modal::About => {
                 let info = self.core_info.as_ref();
-                let value = |key: &str| {
-                    info.and_then(|v| v.get(key))
-                        .and_then(Value::as_str)
-                        .unwrap_or("--")
-                        .to_string()
+                let value = |field: fn(&BuildInfo) -> &String| {
+                    info.map_or_else(|| "--".into(), |info| field(info).clone())
                 };
                 div()
                     .w_full()
@@ -1968,16 +1981,19 @@ impl ResonaApp {
                                     .child(field(
                                         "提交版本",
                                         div().text_sm().child(
-                                            value("commit").chars().take(12).collect::<String>(),
+                                            value(|info| &info.commit)
+                                                .chars()
+                                                .take(12)
+                                                .collect::<String>(),
                                         ),
                                     ))
                                     .child(field(
                                         "构建时间",
-                                        div().text_sm().child(value("buildTime")),
+                                        div().text_sm().child(value(|info| &info.build_time)),
                                     ))
                                     .child(field(
                                         "Rust 运行时",
-                                        div().text_sm().child(value("rustVersion")),
+                                        div().text_sm().child(value(|info| &info.rust_version)),
                                     )),
                             ),
                     )
@@ -2171,16 +2187,11 @@ impl ResonaApp {
                                         this.device_menu = None;
                                         this.modal = Some(Modal::About);
                                         this.request(
-                                            "GetUpdateStatus",
-                                            json!({}),
-                                            Pending::Update("GetUpdateStatus"),
+                                            Command::GetUpdateStatus,
+                                            Pending::Update(UpdateAction::GetUpdateStatus),
                                         );
                                         if this.core_info.is_none() && this.core.is_some() {
-                                            this.request(
-                                                "GetCoreInfo",
-                                                json!({}),
-                                                Pending::CoreInfo,
-                                            );
+                                            this.request(Command::GetCoreInfo, Pending::CoreInfo);
                                         }
                                         cx.notify();
                                     });

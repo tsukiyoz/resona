@@ -85,9 +85,12 @@ impl ResonaApp {
             || !self.workspace.session.switching_channel_id.is_empty()
             || !self.workspace.session.sending_message_id.is_empty()
             || self.workspace.session.channel_id == id
-            || self
-                .pending_actions()
-                .any(|p| matches!(p, Pending::Workspace("SelectChannel") | Pending::Send(_)))
+            || self.pending_actions().any(|p| {
+                matches!(
+                    p,
+                    Pending::Workspace(WorkspaceAction::SelectChannel) | Pending::Send(_)
+                )
+            })
         {
             return;
         }
@@ -108,9 +111,8 @@ impl ResonaApp {
         self.set_push_to_talk(false, cx);
         self.error.clear();
         self.request(
-            "SelectChannel",
-            json!({"id": id}),
-            Pending::Workspace("SelectChannel"),
+            Command::SelectChannel { id: id.into() },
+            Pending::Workspace(WorkspaceAction::SelectChannel),
         );
     }
 
@@ -129,8 +131,12 @@ impl ResonaApp {
             self.pending_actions().any(|pending| {
                 connection_request_matches(pending, &self.selected_server, self.connect_revision)
             }),
-            self.pending_actions()
-                .any(|pending| matches!(pending, Pending::Workspace("DisconnectServer"))),
+            self.pending_actions().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::Workspace(WorkspaceAction::DisconnectServer)
+                )
+            }),
         )
     }
 
@@ -148,9 +154,8 @@ impl ResonaApp {
         self.connect_error.clear();
         if started {
             self.request(
-                "DisconnectServer",
-                json!({}),
-                Pending::Workspace("DisconnectServer"),
+                Command::DisconnectServer,
+                Pending::Workspace(WorkspaceAction::DisconnectServer),
             );
         }
         cx.notify();
@@ -193,8 +198,11 @@ impl ResonaApp {
         };
         self.error.clear();
         self.request(
-            "ReorderChannel",
-            json!({"sessionID": drag.session, "channelID": drag.channel, "beforeID": before}),
+            Command::ReorderChannel {
+                session: drag.session.clone(),
+                id: drag.channel.clone(),
+                before: (!before.is_empty()).then_some(before),
+            },
             Pending::ChannelOrder(drag.session.clone()),
         );
         cx.notify();
@@ -269,8 +277,9 @@ impl ResonaApp {
             return;
         }
         self.request(
-            "GetServerCredentialStatus",
-            json!({"id": server_id}),
+            Command::GetServerCredentialStatus {
+                id: server_id.clone(),
+            },
             Pending::Credential(server_id, self.connect_revision),
         );
     }
@@ -532,9 +541,8 @@ impl ResonaApp {
                                 && !this.workspace.connected()
                             {
                                 this.request(
-                                    "OpenPreview",
-                                    json!({}),
-                                    Pending::Workspace("OpenPreview"),
+                                    Command::OpenPreview,
+                                    Pending::Workspace(WorkspaceAction::Preview),
                                 );
                             }
                             cx.notify();
@@ -1156,8 +1164,9 @@ impl ResonaApp {
                                         entity.update(cx, |this, cx| {
                                             this.moderate_user(
                                                 drag.target.clone(),
-                                                "move",
-                                                &target,
+                                                Moderation::Move {
+                                                    channel: target.clone(),
+                                                },
                                                 cx,
                                             )
                                         });

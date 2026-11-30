@@ -22,10 +22,17 @@ pub fn timestamp(nanos: i64) -> String {
 pub fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
+pub enum Preview<'a> {
+    Open,
+    Leave,
+    Select(&'a str),
+    Send(&'a str),
+}
+
 impl Projection {
-    pub fn preview(&mut self, method: &str, id: &str, text: &str) -> Result<(), String> {
-        match method {
-            "OpenPreview" => {
+    pub fn preview(&mut self, action: Preview<'_>) -> Result<(), String> {
+        match action {
+            Preview::Open => {
                 if self.workspace.session.mode == "preview" {
                     return Ok(());
                 }
@@ -56,7 +63,7 @@ impl Projection {
                 self.workspace.messages.clear();
                 self.workspace.notifications.clear();
             }
-            "LeavePreview" => {
+            Preview::Leave => {
                 self.workspace.session = Session {
                     mode: "offline".into(),
                     nickname: "Resona".into(),
@@ -66,7 +73,7 @@ impl Projection {
                 self.workspace.users.clear();
                 self.workspace.messages.clear();
             }
-            "SelectChannel" if self.workspace.session.mode == "preview" => {
+            Preview::Select(id) if self.workspace.session.mode == "preview" => {
                 if !self.workspace.channels.iter().any(|c| c.id == id) {
                     return Err("频道不存在".into());
                 }
@@ -81,7 +88,7 @@ impl Projection {
                     user.channel_id = id.into();
                 }
             }
-            "SendMessage" if self.workspace.session.mode == "preview" => {
+            Preview::Send(text) if self.workspace.session.mode == "preview" => {
                 let text = text.trim();
                 if text.is_empty() || text.chars().count() > 2000 {
                     return Err("消息需包含 1 至 2000 个字符".into());

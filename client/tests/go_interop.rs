@@ -9,6 +9,12 @@ use std::{
 use tokio::time::{Instant, timeout};
 
 #[cfg(feature = "audio")]
+use resona_client::{
+    core::{Command as CoreCommand, Reply},
+    session::AccountRequest,
+};
+
+#[cfg(feature = "audio")]
 #[test]
 fn opus_decodes_existing_go_packets_and_go_decodes_rust_packets() {
     use resona_client::audio::{Decoder, Encoder, FRAME, RATE};
@@ -199,14 +205,14 @@ async fn account_owner_channel_crud_and_chat_survive_server_restart() {
         C::Account(AccountRequest {
             action: "register".into(),
             username: "persist-owner".into(),
-            password: "local-persist-password".to_string().into(),
+            password: "local-persist-password".to_string().to_owned().into(),
             nickname: "中文昵称🙂".into(),
             ..Default::default()
         }),
     )
     .await;
     let uid = owner.handle.state.borrow().state.account_uid.clone();
-    command(&owner.handle, C::ClaimOwner(peer.2.clone().unwrap())).await;
+    command(&owner.handle, C::ClaimOwner(peer.2.clone().unwrap().into())).await;
     command(
         &owner.handle,
         C::Watch {
@@ -279,7 +285,7 @@ async fn account_owner_channel_crud_and_chat_survive_server_restart() {
         C::Account(AccountRequest {
             action: "password".into(),
             username: "persist-owner".into(),
-            password: "local-persist-password".to_string().into(),
+            password: "local-persist-password".to_string().to_owned().into(),
             ..Default::default()
         }),
     )
@@ -422,6 +428,13 @@ impl resona_client::credentials::Backend for MemoryCredentials {
     }
 }
 #[cfg(feature = "audio")]
+fn save_server(profile: &resona_client::config::ServerProfile, password: &str) -> CoreCommand {
+    CoreCommand::SaveServer {
+        profile: profile.clone(),
+        password: password.to_owned().into(),
+    }
+}
+#[cfg(feature = "audio")]
 async fn persistent_core(
     directory: &Path,
     credentials: MemoryCredentials,
@@ -431,12 +444,12 @@ async fn persistent_core(
     options.credentials = Some(Box::new(credentials));
     let core = resona_client::core::Core::start(options).await.unwrap();
     core.handle
-        .request(
-            "SetVoicePreferences",
-            serde_json::json!({
-                "enabled": false, "deafened": true, "autoUnmuteOnConnect": false,
-            }),
-        )
+        .request(CoreCommand::SetVoicePreferences(
+            resona_client::audio::Config {
+                deafened: true,
+                ..Default::default()
+            },
+        ))
         .await
         .unwrap();
     core
@@ -464,7 +477,6 @@ async fn wait_core_connection(handle: &mut resona_client::core::Handle, mode: &s
 #[tokio::test]
 async fn failed_authentication_bookmark_can_be_edited_retried_and_deleted() {
     use resona_client::{config::ServerProfile, credentials::Store};
-    use serde_json::json;
     let (_peer, address, _) = start_peer(&["-server", "-server-password", "changed-password"]);
     let directory = tempfile::tempdir().unwrap();
     let credentials = MemoryCredentials::default();
@@ -479,14 +491,13 @@ async fn failed_authentication_bookmark_can_be_edited_retried_and_deleted() {
     let core = persistent_core(directory.path(), credentials.clone()).await;
     let mut handle = core.handle.clone();
     handle
-        .request(
-            "SaveServer",
-            json!({"profile":profile,"password":"old-password"}),
-        )
+        .request(save_server(&profile, "old-password"))
         .await
         .unwrap();
     handle
-        .request("ConnectSavedServer", json!({"id":profile.id}))
+        .request(CoreCommand::ConnectSavedServer {
+            id: profile.id.to_owned(),
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "failed").await;
@@ -495,22 +506,19 @@ async fn failed_authentication_bookmark_can_be_edited_retried_and_deleted() {
     let path = directory.path().join("servers.json");
     let original = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"{").unwrap();
-    assert!(
-        handle
-            .request("SaveServer", json!({"profile":profile}))
-            .await
-            .is_err()
-    );
+    assert!(handle.request(save_server(&profile, "")).await.is_err());
     assert_eq!(handle.view.borrow().workspace.session.mode, "failed");
     assert_eq!(handle.view.borrow().workspace.servers[0].name, "fixture");
     std::fs::write(&path, original).unwrap();
     let edited = handle
-        .request("SaveServer", json!({"profile":profile}))
+        .request(save_server(&profile, ""))
         .await
+        .unwrap()
+        .into_workspace()
         .unwrap();
-    assert_eq!(edited["session"]["mode"], "offline");
-    assert_eq!(edited["session"]["serverID"], "");
-    assert_eq!(edited["session"]["error"], "");
+    assert_eq!(edited.session.mode, "offline");
+    assert_eq!(edited.session.server_id, "");
+    assert_eq!(edited.session.error, "");
     assert_eq!(
         *Store::new(credentials.clone())
             .get(&profile.credential_key())
@@ -519,46 +527,56 @@ async fn failed_authentication_bookmark_can_be_edited_retried_and_deleted() {
         "editing metadata must not discard the saved password"
     );
     handle
-        .request("ConnectSavedServer", json!({"id":profile.id}))
+        .request(CoreCommand::ConnectSavedServer {
+            id: profile.id.to_owned(),
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "failed").await;
     let edited = handle
-        .request(
-            "SaveServer",
-            json!({"profile":profile,"password":"changed-password"}),
-        )
+        .request(save_server(&profile, "changed-password"))
         .await
+        .unwrap()
+        .into_workspace()
         .unwrap();
-    assert_eq!(edited["session"]["mode"], "offline");
+    assert_eq!(edited.session.mode, "offline");
     handle
-        .request("ConnectSavedServer", json!({"id":profile.id}))
+        .request(CoreCommand::ConnectSavedServer {
+            id: profile.id.to_owned(),
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
-    for (method, params) in [
-        ("SaveServer", json!({"profile":profile})),
-        ("DeleteServer", json!({"id":profile.id})),
+    for command in [
+        save_server(&profile, ""),
+        CoreCommand::DeleteServer {
+            id: profile.id.to_owned(),
+        },
     ] {
-        let error = handle.request(method, params).await.unwrap_err();
+        let error = handle.request(command).await.unwrap_err();
         assert!(error.starts_with("请退出服务器后"), "{error}");
     }
-    handle.request("DisconnectServer", json!({})).await.unwrap();
+    handle.request(CoreCommand::DisconnectServer).await.unwrap();
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"old-password","remember":true}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "old-password".to_owned().into(),
+            remember: true,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "failed").await;
     let deleted = handle
-        .request("DeleteServer", json!({"id":profile.id}))
+        .request(CoreCommand::DeleteServer {
+            id: profile.id.to_owned(),
+        })
         .await
+        .unwrap()
+        .into_workspace()
         .unwrap();
-    assert!(deleted["servers"].as_array().unwrap().is_empty());
-    assert_eq!(deleted["session"]["mode"], "offline");
-    assert_eq!(deleted["session"]["serverID"], "");
+    assert!(deleted.servers.is_empty());
+    assert_eq!(deleted.session.mode, "offline");
+    assert_eq!(deleted.session.server_id, "");
     assert!(
         !Store::new(credentials)
             .has(&profile.credential_key())
@@ -577,7 +595,6 @@ async fn failed_authentication_bookmark_can_be_edited_retried_and_deleted() {
 #[tokio::test]
 async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
     use resona_client::{config::ServerProfile, credentials::Store};
-    use serde_json::json;
     use std::sync::atomic::Ordering;
     let directory = tempfile::tempdir().unwrap();
     let credentials = MemoryCredentials::default();
@@ -601,15 +618,18 @@ async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
         ..Default::default()
     };
     let created = handle
-        .request(
-            "SaveServer",
-            json!({"profile":profile,"password":"original-password"}),
-        )
+        .request(save_server(&profile, "original-password"))
         .await
+        .unwrap()
+        .into_workspace()
         .unwrap();
-    assert_eq!(created["session"]["mode"], "offline");
-    assert_eq!(created["servers"][0]["skipPasswordStorage"], false);
-    assert!(!created.to_string().contains("original-password"));
+    assert_eq!(created.session.mode, "offline");
+    assert!(!created.servers[0].skip_password_storage);
+    assert!(
+        !serde_json::to_string(&*created)
+            .unwrap()
+            .contains("original-password")
+    );
     let path = directory.path().join("servers.json");
     assert!(
         !std::fs::read_to_string(&path)
@@ -617,10 +637,7 @@ async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
             .contains("original-password")
     );
     credentials.deny_reads.store(true, Ordering::SeqCst);
-    handle
-        .request("SaveServer", json!({"profile":profile,"password":""}))
-        .await
-        .unwrap();
+    handle.request(save_server(&profile, "")).await.unwrap();
     credentials.deny_reads.store(false, Ordering::SeqCst);
     assert_eq!(
         *Store::new(credentials.clone())
@@ -634,10 +651,7 @@ async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
     credentials.deny_writes.store(true, Ordering::SeqCst);
     profile.name = "must not be published".into();
     let error = handle
-        .request(
-            "SaveServer",
-            json!({"profile":profile,"password":"replacement-password"}),
-        )
+        .request(save_server(&profile, "replacement-password"))
         .await
         .unwrap_err();
     assert!(error.starts_with("无法保存服务器密码"), "{error}");
@@ -645,10 +659,7 @@ async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
     let mut moved = profile.clone();
     moved.address = "127.0.0.1:9999".into();
     let error = handle
-        .request(
-            "SaveServer",
-            json!({"profile":moved,"password":"replacement-password"}),
-        )
+        .request(save_server(&moved, "replacement-password"))
         .await
         .unwrap_err();
     assert!(error.starts_with("无法保存服务器密码"), "{error}");
@@ -677,8 +688,8 @@ async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
         *credentials.block_writes.0.lock().unwrap() = true;
         let release = Release(credentials.clone());
         let writer = handle.clone();
-        let params = json!({"profile":changed,"password":"replacement-password"});
-        let save = tokio::spawn(async move { writer.request("SaveServer", params).await });
+        let command = save_server(&changed, "replacement-password");
+        let save = tokio::spawn(async move { writer.request(command).await });
         timeout(Duration::from_secs(2), credentials.write_entered.notified())
             .await
             .unwrap();
@@ -715,7 +726,6 @@ async fn bookmark_password_save_handles_denial_and_partial_storage_failure() {
 #[tokio::test]
 async fn bookmark_mutations_preserve_other_sessions_and_protect_pending_workers() {
     use resona_client::config::ServerProfile;
-    use serde_json::json;
     let (peer, address, _) = start_peer(&["-server"]);
     let directory = tempfile::tempdir().unwrap();
     let core = persistent_core(directory.path(), MemoryCredentials::default()).await;
@@ -728,27 +738,24 @@ async fn bookmark_mutations_preserve_other_sessions_and_protect_pending_workers(
         address: address.to_string(),
         ..Default::default()
     };
+    handle.request(save_server(&profile, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":profile}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
     let session_id = handle.view.borrow().workspace.session.id.clone();
     let mut other = profile.clone();
     other.id = "other".into();
+    handle.request(save_server(&other, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":other}))
-        .await
-        .unwrap();
-    handle
-        .request("DeleteServer", json!({"id":other.id}))
+        .request(CoreCommand::DeleteServer {
+            id: other.id.to_owned(),
+        })
         .await
         .unwrap();
     assert_eq!(handle.view.borrow().workspace.session.id, session_id);
@@ -756,40 +763,44 @@ async fn bookmark_mutations_preserve_other_sessions_and_protect_pending_workers(
 
     drop(peer);
     wait_core_connection(&mut handle, "reconnecting").await;
-    for (method, params) in [
-        ("SaveServer", json!({"profile":profile})),
-        ("DeleteServer", json!({"id":profile.id})),
+    for command in [
+        save_server(&profile, ""),
+        CoreCommand::DeleteServer {
+            id: profile.id.to_owned(),
+        },
     ] {
-        let error = handle.request(method, params).await.unwrap_err();
+        let error = handle.request(command).await.unwrap_err();
         assert!(error.starts_with("请退出服务器后"), "{error}");
     }
-    handle.request("DisconnectServer", json!({})).await.unwrap();
+    handle.request(CoreCommand::DisconnectServer).await.unwrap();
 
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut pending = profile;
     pending.address = socket.local_addr().unwrap().to_string();
+    handle.request(save_server(&pending, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":pending}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":pending.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: pending.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connecting").await;
-    for (method, params) in [
-        ("SaveServer", json!({"profile":pending})),
-        ("DeleteServer", json!({"id":pending.id})),
+    for command in [
+        save_server(&pending, ""),
+        CoreCommand::DeleteServer {
+            id: pending.id.to_owned(),
+        },
     ] {
-        let error = handle.request(method, params).await.unwrap_err();
+        let error = handle.request(command).await.unwrap_err();
         assert!(error.starts_with("请退出服务器后"), "{error}");
     }
-    handle.request("DisconnectServer", json!({})).await.unwrap();
+    handle.request(CoreCommand::DisconnectServer).await.unwrap();
     handle
-        .request("DeleteServer", json!({"id":pending.id}))
+        .request(CoreCommand::DeleteServer {
+            id: pending.id.to_owned(),
+        })
         .await
         .unwrap();
     assert!(handle.view.borrow().workspace.session.server_id.is_empty());
@@ -801,7 +812,6 @@ async fn bookmark_mutations_preserve_other_sessions_and_protect_pending_workers(
 #[tokio::test]
 async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
     use resona_client::{config::ServerProfile, credentials::Store};
-    use serde_json::json;
     let (_peer, address, key) = start_peer(&["-server"]);
     let directory = tempfile::tempdir().unwrap();
     let credentials = MemoryCredentials::default();
@@ -816,39 +826,47 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
         server_public_key: key.iter().map(|b| format!("{b:02x}")).collect(),
         ..Default::default()
     };
+    handle.request(save_server(&profile, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":profile}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only","remember":true}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: true,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
     let id = handle.view.borrow().workspace.session.id.clone();
-    handle.request("AccountCommand", json!({"sessionID":id,"action":"register","username":"persistent_account","nickname":"持续登录玩家","password":"account-test-password"})).await.unwrap();
+    handle
+        .request(CoreCommand::Account {
+            session: id.clone(),
+            request: AccountRequest {
+                action: "register".into(),
+                username: "persistent_account".into(),
+                nickname: "持续登录玩家".into(),
+                password: "account-test-password".to_owned().into(),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
     let uid = handle.view.borrow().workspace.session.account_uid.clone();
     assert!(!uid.is_empty());
     let first = Store::new(credentials.clone())
         .get(&profile.account_credential_key())
         .unwrap();
     assert!(first.starts_with("ra1_"));
-    // Recovery credentials are managed internally, never a manual login/export option.
+    // There is no command to export a recovery credential or use one for manual login.
     assert!(
         handle
-            .request("GetAccountToken", json!({"sessionID":id}))
-            .await
-            .is_err()
-    );
-    assert!(
-        handle
-            .request(
-                "AccountCommand",
-                json!({"sessionID":id,"action":"token","token":first.as_str()})
-            )
+            .request(CoreCommand::Account {
+                session: id,
+                request: AccountRequest {
+                    action: "token".into(),
+                    token: first.as_str().to_owned().into(),
+                    ..Default::default()
+                }
+            })
             .await
             .is_err()
     );
@@ -856,7 +874,9 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
     let core = persistent_core(directory.path(), credentials.clone()).await;
     let mut handle = core.handle.clone();
     handle
-        .request("ConnectSavedServer", json!({"id":profile.id}))
+        .request(CoreCommand::ConnectSavedServer {
+            id: profile.id.to_owned(),
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
@@ -870,10 +890,12 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
         .unwrap();
     assert_ne!(*first, *second);
     // A saved server password is independent of remembered account identity.
-    handle.request("DisconnectServer", json!({})).await.unwrap();
+    handle.request(CoreCommand::DisconnectServer).await.unwrap();
     wait_core_connection(&mut handle, "offline").await;
     handle
-        .request("ForgetServerPassword", json!({"id":profile.id}))
+        .request(CoreCommand::ForgetServerPassword {
+            id: profile.id.to_owned(),
+        })
         .await
         .unwrap();
     assert!(
@@ -882,17 +904,29 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
             .unwrap()
     );
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
     assert_eq!(handle.view.borrow().workspace.session.account_uid, uid);
     tokio::time::sleep(Duration::from_millis(550)).await;
     let id = handle.view.borrow().workspace.session.id.clone();
-    handle.request("AccountCommand", json!({"sessionID":id,"action":"change_password","password":"account-test-password","newPassword":"changed-test-password"})).await.unwrap();
+    handle
+        .request(CoreCommand::Account {
+            session: id,
+            request: AccountRequest {
+                action: "change_password".into(),
+                password: "account-test-password".to_owned().into(),
+                new_password: "changed-test-password".to_owned().into(),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
     let third = Store::new(credentials.clone())
         .get(&profile.account_credential_key())
         .unwrap();
@@ -901,10 +935,11 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
     let core = persistent_core(directory.path(), credentials.clone()).await;
     let mut handle = core.handle.clone();
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
@@ -912,7 +947,13 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
     tokio::time::sleep(Duration::from_millis(550)).await;
     let id = handle.view.borrow().workspace.session.id.clone();
     handle
-        .request("AccountCommand", json!({"sessionID":id,"action":"logout"}))
+        .request(CoreCommand::Account {
+            session: id,
+            request: AccountRequest {
+                action: "logout".into(),
+                ..Default::default()
+            },
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "offline").await;
@@ -922,10 +963,11 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
             .unwrap()
     );
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
@@ -939,7 +981,7 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
             .is_empty()
     );
     // A revoked saved token fails visibly; the deliberate next connection is guest.
-    handle.request("DisconnectServer", json!({})).await.unwrap();
+    handle.request(CoreCommand::DisconnectServer).await.unwrap();
     wait_core_connection(&mut handle, "offline").await;
     Store::new(credentials.clone())
         .set(&profile.account_credential_key(), &first)
@@ -948,19 +990,21 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
     let core = persistent_core(directory.path(), credentials.clone()).await;
     let mut handle = core.handle.clone();
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "failed").await;
     // Retry reads through the credential queue after the rejected token's deletion.
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
@@ -990,7 +1034,6 @@ async fn account_login_survives_fresh_cores_rotates_and_logout_forgets() {
 #[tokio::test]
 async fn account_storage_denial_is_visible_and_preserves_confirmed_login() {
     use resona_client::config::ServerProfile;
-    use serde_json::json;
     use std::sync::atomic::Ordering;
     let (_peer, address, key) = start_peer(&["-server"]);
     let directory = tempfile::tempdir().unwrap();
@@ -1006,21 +1049,30 @@ async fn account_storage_denial_is_visible_and_preserves_confirmed_login() {
         server_public_key: key.iter().map(|b| format!("{b:02x}")).collect(),
         ..Default::default()
     };
+    handle.request(save_server(&profile, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":profile}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
     credentials.deny_writes.store(true, Ordering::SeqCst);
     let id = handle.view.borrow().workspace.session.id.clone();
-    handle.request("AccountCommand", json!({"sessionID":id,"action":"register","username":"storage_denied","password":"account-test-password"})).await.unwrap();
+    handle
+        .request(CoreCommand::Account {
+            session: id,
+            request: AccountRequest {
+                action: "register".into(),
+                username: "storage_denied".into(),
+                password: "account-test-password".to_owned().into(),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
             let workspace = handle.view.borrow_and_update().workspace.clone();
@@ -1039,10 +1091,11 @@ async fn account_storage_denial_is_visible_and_preserves_confirmed_login() {
     let core = persistent_core(directory.path(), credentials.clone()).await;
     let mut handle = core.handle.clone();
     handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "failed").await;
@@ -1062,7 +1115,6 @@ async fn account_storage_denial_is_visible_and_preserves_confirmed_login() {
 #[tokio::test]
 async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     use resona_client::{config::ServerProfile, credentials::Store};
-    use serde_json::json;
     let (_peer, address, key) = start_peer(&["-server"]);
     let directory = tempfile::tempdir().unwrap();
     let credentials = MemoryCredentials::default();
@@ -1086,15 +1138,13 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
         server_public_key: key.iter().map(|b| format!("{b:02x}")).collect(),
         ..Default::default()
     };
+    handle.request(save_server(&profile, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":profile}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
@@ -1102,7 +1152,17 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     let id = handle.view.borrow().workspace.session.id.clone();
     let account = handle.clone();
     let login = tokio::spawn(async move {
-        account.request("AccountCommand", json!({"sessionID":id,"action":"register","username":"blocked_storage","password":"account-test-password"})).await
+        account
+            .request(CoreCommand::Account {
+                session: id,
+                request: AccountRequest {
+                    action: "register".into(),
+                    username: "blocked_storage".into(),
+                    password: "account-test-password".to_owned().into(),
+                    ..Default::default()
+                },
+            })
+            .await
     });
     timeout(Duration::from_secs(2), credentials.write_entered.notified())
         .await
@@ -1119,13 +1179,21 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     .await
     .unwrap();
     let w = handle.view.borrow().workspace.clone();
-    timeout(Duration::from_secs(1), handle.request("SendChannelMessage",json!({
-        "sessionID":w.session.id,"channelID":w.session.channel_id,"text":"control remains available",
-    }))).await.unwrap().unwrap();
+    timeout(
+        Duration::from_secs(1),
+        handle.request(CoreCommand::SendChannelMessage {
+            session: w.session.id.clone(),
+            channel: w.session.channel_id.clone(),
+            text: "control remains available".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!login.is_finished());
     timeout(
         Duration::from_secs(1),
-        handle.request("DisconnectServer", json!({})),
+        handle.request(CoreCommand::DisconnectServer),
     )
     .await
     .unwrap()
@@ -1135,7 +1203,9 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     let delete = handle.clone();
     let deletion = tokio::spawn(async move {
         delete
-            .request("DeleteServer", json!({"id":"blocked"}))
+            .request(CoreCommand::DeleteServer {
+                id: "blocked".to_owned(),
+            })
             .await
     });
     tokio::task::yield_now().await;
@@ -1157,15 +1227,13 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     // A separately stalled write may not keep application shutdown open.
     let core = persistent_core(directory.path(), credentials.clone()).await;
     let mut handle = core.handle.clone();
+    handle.request(save_server(&profile, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":profile}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":profile.id,"password":"local-test-only"}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: profile.id.to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: false,
+        })
         .await
         .unwrap();
     wait_core_connection(&mut handle, "connected").await;
@@ -1174,9 +1242,17 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     let id = handle.view.borrow().workspace.session.id.clone();
     let account = handle.clone();
     let login = tokio::spawn(async move {
-        account.request("AccountCommand",json!({
-        "sessionID":id,"action":"password","username":"blocked_storage","password":"account-test-password",
-    })).await
+        account
+            .request(CoreCommand::Account {
+                session: id,
+                request: AccountRequest {
+                    action: "password".into(),
+                    username: "blocked_storage".into(),
+                    password: "account-test-password".to_owned().into(),
+                    ..Default::default()
+                },
+            })
+            .await
     });
     timeout(Duration::from_secs(2), credentials.write_entered.notified())
         .await
@@ -1184,13 +1260,18 @@ async fn pending_account_storage_keeps_control_and_shutdown_responsive() {
     let status = handle.clone();
     let status = tokio::spawn(async move {
         status
-            .request("GetServerCredentialStatus", json!({"id":"blocked"}))
+            .request(CoreCommand::GetServerCredentialStatus {
+                id: "blocked".to_owned(),
+            })
             .await
     });
     tokio::time::sleep(Duration::from_millis(10)).await;
     timeout(
         Duration::from_secs(1),
-        handle.request("PrepareShutdown", json!({"notificationEnabled":false})),
+        handle.request(CoreCommand::PrepareShutdown {
+            notification_enabled: false,
+            notification_volume: 0,
+        }),
     )
     .await
     .expect("credential status blocked graceful disconnect")
@@ -1225,7 +1306,6 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
         audio::{Config, Params, Spec},
         core::{Core, Options},
     };
-    use serde_json::json;
     let (_peer, address, key) = start_peer(&["-server"]);
     let directory = tempfile::tempdir().unwrap();
     let mut options = Options::local().unwrap();
@@ -1253,7 +1333,7 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
         },
     };
     handle
-        .request("SetVoicePreferences", json!(config))
+        .request(CoreCommand::SetVoicePreferences(config.clone()))
         .await
         .unwrap();
     let profile = resona_client::config::ServerProfile {
@@ -1265,15 +1345,13 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
         server_public_key: key.iter().map(|b| format!("{b:02x}")).collect(),
         ..Default::default()
     };
+    handle.request(save_server(&profile, "")).await.unwrap();
     handle
-        .request("SaveServer", json!({"profile":profile}))
-        .await
-        .unwrap();
-    handle
-        .request(
-            "ConnectServerWithPassword",
-            json!({"id":"product","password":"local-test-only","remember":true}),
-        )
+        .request(CoreCommand::ConnectServerWithPassword {
+            id: "product".to_owned(),
+            password: "local-test-only".to_owned().into(),
+            remember: true,
+        })
         .await
         .unwrap();
     timeout(Duration::from_secs(5), async {
@@ -1302,12 +1380,18 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
     let session = workspace.session.id.clone();
     let channel = workspace.session.channel_id.clone();
     assert_eq!(workspace.session.server_role, "guest");
-    let before = json!(handle.view.borrow().voice);
+    let before = Config::from(&handle.view.borrow().voice);
     handle
-        .request(
-            "AccountCommand",
-            json!({"sessionID":session,"action":"register","username":"product_account","nickname":"中文玩家🙂","password":"local-account-password"}),
-        )
+        .request(CoreCommand::Account {
+            session: session.clone(),
+            request: AccountRequest {
+                action: "register".into(),
+                username: "product_account".into(),
+                nickname: "中文玩家🙂".into(),
+                password: "local-account-password".to_owned().into(),
+                ..Default::default()
+            },
+        })
         .await
         .unwrap();
     timeout(Duration::from_secs(2), async {
@@ -1317,15 +1401,11 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
                 && view.workspace.session.chat_state == "ready"
             {
                 assert_eq!(view.workspace.session.server_role, "member");
-                let after = json!(view.voice);
-                for key in serde_json::to_value(&config)
-                    .unwrap()
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                {
-                    assert_eq!(after[key], before[key], "registration replaced {key}");
-                }
+                assert_eq!(
+                    Config::from(&view.voice),
+                    before,
+                    "registration replaced voice settings"
+                );
                 break;
             }
             handle.view.changed().await.unwrap();
@@ -1334,23 +1414,46 @@ async fn product_core_connects_synchronizes_chats_and_exits_without_devices() {
     .await
     .unwrap();
     let details = handle
-        .request(
-            "GetChannelDetails",
-            json!({"sessionID":session,"channelID":channel}),
-        )
+        .request(CoreCommand::GetChannelDetails {
+            session: session.clone(),
+            channel: channel.clone(),
+        })
         .await
         .unwrap();
-    assert_eq!(details["id"], channel);
+    let Reply::Channel(details) = details else {
+        panic!("expected channel details")
+    };
+    assert_eq!(details.id, channel);
     let sent = handle
-        .request(
-            "SendChannelMessage",
-            json!({"sessionID":session,"channelID":channel,"text":"product integration"}),
-        )
+        .request(CoreCommand::SendChannelMessage {
+            session: session.clone(),
+            channel: channel.clone(),
+            text: "product integration".into(),
+        })
         .await
+        .unwrap()
+        .into_workspace()
         .unwrap();
-    assert_eq!(sent["messages"][0]["status"], "sent");
-    assert!(handle.request("SetUserPlayback",json!({"sessionID":session,"userID":workspace.session.self_id,"instance":workspace.users.iter().find(|u|u.is_self).unwrap().instance,"volume":200,"muted":false})).await.is_err());
-    handle.request("DisconnectServer", json!({})).await.unwrap();
+    assert_eq!(sent.messages[0].status, "sent");
+    assert!(
+        handle
+            .request(CoreCommand::SetUserPlayback {
+                session,
+                user: workspace.session.self_id.clone(),
+                instance: workspace
+                    .users
+                    .iter()
+                    .find(|u| u.is_self)
+                    .unwrap()
+                    .instance
+                    .clone(),
+                volume: 200,
+                muted: false
+            })
+            .await
+            .is_err()
+    );
+    handle.request(CoreCommand::DisconnectServer).await.unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
             if handle.view.borrow().workspace.session.mode == "offline" {
@@ -1572,7 +1675,7 @@ async fn channel_order_is_authoritative_and_does_not_change_default_or_voice_rou
     owner
         .handle
         .command(
-            AppCommand::ClaimOwner(peer.2.clone().unwrap()),
+            AppCommand::ClaimOwner(peer.2.clone().unwrap().into()),
             Instant::now() + Duration::from_secs(3),
             &cancel,
         )
@@ -2463,7 +2566,7 @@ async fn restricted_channel_temporary_pull_identity_change_and_kick() {
     )
     .await
     .unwrap();
-    send(&owner.handle, C::ClaimOwner(peer.2.clone().unwrap()))
+    send(&owner.handle, C::ClaimOwner(peer.2.clone().unwrap().into()))
         .await
         .unwrap();
     send(

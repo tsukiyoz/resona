@@ -113,10 +113,11 @@ pub(super) struct SubmittedDraft {
 }
 
 impl ResonaApp {
-    pub(super) fn register_submitted_draft(&mut self, value: &Value, submitted: SubmittedDraft) {
-        let Ok(workspace) = serde_json::from_value::<Workspace>(value.clone()) else {
-            return;
-        };
+    pub(super) fn register_submitted_draft(
+        &mut self,
+        workspace: &Workspace,
+        submitted: SubmittedDraft,
+    ) {
         let message = submitted
             .retry_id
             .as_ref()
@@ -238,18 +239,16 @@ impl ResonaApp {
         };
         if self.workspace.session.mode == "preview" {
             self.request(
-                "SendMessage",
-                json!({"text": text}),
+                Command::SendPreviewMessage { text },
                 Pending::Send(submitted),
             );
         } else {
             self.request(
-                "SendChannelMessage",
-                json!({
-                    "sessionID": self.workspace.session.id,
-                    "channelID": self.workspace.session.channel_id,
-                    "text": text,
-                }),
+                Command::SendChannelMessage {
+                    session: self.workspace.session.id.clone(),
+                    channel: self.workspace.session.channel_id.clone(),
+                    text,
+                },
                 Pending::Send(submitted),
             );
         }
@@ -297,8 +296,10 @@ impl ResonaApp {
         };
         self.modal = None;
         self.request(
-            "RetryMessage",
-            json!({"id": message_id, "allowDuplicate": allow_duplicate}),
+            Command::RetryMessage {
+                id: message_id,
+                allow_duplicate,
+            },
             Pending::Send(submitted),
         );
         cx.notify();
@@ -531,11 +532,16 @@ impl ResonaApp {
             session.chat_epoch,
             session.chat_generation,
         );
-        let params = json!({"sessionID": session.id, "channelID": session.channel_id, "epoch": session.chat_epoch,
-            "generation": session.chat_generation, "before": session.chat_before});
+        let command = Command::LoadChannelHistory {
+            session: session.id.clone(),
+            channel: session.channel_id.clone(),
+            epoch: session.chat_epoch,
+            generation: session.chat_generation,
+            before: session.chat_before,
+        };
         self.chat.history_error.clear();
         self.chat.follow_bottom = false;
-        self.request("LoadChannelHistory", params, pending);
+        self.request(command, pending);
         cx.notify();
     }
     pub(super) fn render_chat(
@@ -729,8 +735,7 @@ impl ResonaApp {
                                                     Arc::make_mut(&mut this.workspace).session.chat_state = "loading".into();
                                                         this.pending.retain(|_, pending| !matches!(pending.action, Pending::ChatRetry(..)));
                                                         this.request(
-                                                            "RetryChannelChat",
-                                                            json!({"sessionID": session, "channelID": channel}),
+                                                            Command::RetryChannelChat { session: session.clone(), channel: channel.clone() },
                                                             Pending::ChatRetry(session, channel, epoch),
                                                         );
                                                         cx.notify();
