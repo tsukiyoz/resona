@@ -1,5 +1,12 @@
 # 当前验证记录
 
+## 2026-12-01 网络与语音质量只读观测
+
+- T9（`7edd8a8`）：不改 RN07 线协议，从带序号且未重传的可靠控制 ACK 采样 RTT（1/8 EWMA、30 秒过期回落「待采样」），累计播放窗缺帧/迟到/Opus 补帧与设备回调断粮，按会话隔离并接入内存诊断环；服务端 `VoiceRing` 记录满槽覆写与 >100 ms 过期丢弃，写入断线 `slog` 日志并暴露至管理 `/api/admin/v1/state` 及 Huma OpenAPI；桌面语音栏在真实连接中展示四档状态及悬停快照，失焦不为指标重绘。
+- Windows 实机（同源码树构建便携包与本地回环服务）通过离线隐藏、连接显示「良好」及悬停指标、静置 35 秒过期转「待采样」且诊断导出不含过期 RTT、以及断开与重连恢复。Windows 自动化通过客户端 70/70 单测、Go/Rust 回环互通 38/38、桌面 82/82 单测及 Go 四包测试；macOS 通过客户端 70 单测 + 38 互通、桌面 82 单测 + 1 集成、Go 全量与 race、`make lint`、两端严格 Clippy、release 打包与签名校验。
+- `tsukiyo` 预发只读检查确认容器健康、回环管理页和 OpenAPI 200 及 `VoiceQueueDrops` 契约一致（预发镜像为提交前 `dirty=true` 构建，正式长听前需以干净提交重部署）。
+- 留待 T5 综合实机回归：弱网/高延迟档位、非零音频计数与切设备保留、负载下服务端管理接口实际计数、悬停与失焦重绘实测。验收记录见 `tsukiyo:/root/resona-advance/verify/` 下的 `2026-12-01_T9-windows/` 和 `2026-12-01_T9-staging/`。
+
 ## 2026-11-30 桌面与核心命令回执强类型化
 
 - T3（`1a40d85`）：新增 `client/src/core/command.rs`（禁 `Debug`/`Serialize`，密码与认领码使用 `Zeroizing<String>`），以强类型 `Command` / `Reply` 彻底移除 `client/src/core.rs` 与 `desktop/src/core.rs` 中的字符串路由及动态 JSON 边界；工作区回执直接复用已发布的 `Arc<Workspace>`。紧急队列、连接/PTT 意图代次及运行时请求/会话/频道归属检查维持原语义，并补齐退出同时作废排队连接和 PTT 动作的单测。
