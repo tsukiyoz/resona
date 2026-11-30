@@ -18,6 +18,8 @@ typedef struct {
     ma_pcm_rb playback, reference, monitor;
     ma_uint64 written[2], consumed[2];
     ma_atomic_uint64 discard[2];
+    ma_atomic_uint64 underruns;
+    ma_uint64 underrun_count; /* output callback only */
     ma_bool32 context_ok, input_ok, output_ok, capture_ok, playback_ok, reference_ok, monitor_ok;
     ma_atomic_uint32 epoch, failed, closing;
     ma_timer clock;
@@ -82,7 +84,12 @@ static void data_callback(ma_device *device, void *output, const void *input, ma
     if (output) {
         float *out=(float*)output;
         memset(out,0,(size_t)frames*2*sizeof(float));
-        output_read(d,0,out,frames);
+        /* Count shortages after playback starts, excluding intentional discard. */
+        ma_uint64 discarded=ma_atomic_uint64_get(&d->discard[0]);
+        ma_bool32 primed=d->consumed[0]>discarded;
+        ma_uint32 played=output_read(d,0,out,frames);
+        if(played<frames && (primed || played>0) && discarded==ma_atomic_uint64_get(&d->discard[0]))
+            ma_atomic_uint64_set(&d->underruns,++d->underrun_count);
         rb_write(&d->reference,out,frames,2);
         float local[RA_FRAME*2];
         for (ma_uint32 i=0;i<frames;) {
@@ -171,6 +178,7 @@ ra_device *ra_device_open(int input,int output,const char *input_id,const char *
 fail:ra_device_close(d);return NULL;
 }
 int ra_device_failed(ra_device *d){return (int)ma_atomic_uint32_get(&d->failed);}
+ma_uint64 ra_device_underruns(ra_device *d){return ma_atomic_uint64_get(&d->underruns);}
 void ra_device_epoch(ra_device *d,ma_uint32 epoch){ma_atomic_uint32_set(&d->epoch,epoch);}
 void ra_device_discard(ra_device *d){for(int i=0;i<2;i++)ma_atomic_uint64_set(&d->discard[i],d->written[i]);}
 int ra_device_capture(ra_device *d,ra_frame *out) {

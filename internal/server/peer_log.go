@@ -3,9 +3,15 @@ package server
 import (
 	"log/slog"
 	"net"
+	"time"
 
 	w "github.com/tsukiyoz/resona/internal/nativewire"
 )
+
+func logPeerDisconnected(logger *slog.Logger, connectedAt time.Time, drops w.VoiceQueueDrops) {
+	logger.Info("client disconnected", "duration_ms", time.Since(connectedAt).Milliseconds(),
+		"voice_queue_overwritten", drops.Overwritten, "voice_queue_expired", drops.Expired)
+}
 
 func connectionLogger(c w.Connection, member w.Member) *slog.Logger {
 	remoteAddr, remoteIP := "unknown", "unknown"

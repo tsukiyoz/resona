@@ -26,6 +26,7 @@ pub enum Kind {
     VoiceApplied,
     VoiceFailed,
     VoiceCounters,
+    NetworkQuality,
     CoreStopped,
 }
 #[derive(Clone, Copy, Serialize)]
@@ -45,13 +46,20 @@ pub enum Field {
     Sent,
     SendErrors,
     CaptureDrops,
+    RxMissing,
+    RxLate,
+    PlcFrames,
+    PlaybackUnderruns,
+    RttUs,
+    SmoothedRttUs,
+    RttJitterUs,
 }
 #[derive(Clone, Copy)]
 struct Event {
     at: Instant,
     time: i64,
     kind: Kind,
-    fields: [Option<(Field, i64)>; 6],
+    fields: [Option<(Field, i64)>; 7],
 }
 struct Ring {
     entries: Box<[Option<Event>]>,
@@ -96,6 +104,47 @@ impl Default for Recorder {
     }
 }
 impl Recorder {
+    pub fn record_quality(&self, quality: &crate::model::NetworkQuality) {
+        use Field as F;
+        let c = &quality.audio;
+        let number = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        self.record(
+            Kind::VoiceCounters,
+            &[
+                (F::Received, number(c.received)),
+                (F::Dropped, number(c.dropped)),
+                (F::Decoded, number(c.decoded)),
+                (F::DecodeErrors, number(c.decode_errors)),
+                (F::Sent, number(c.sent)),
+                (F::SendErrors, number(c.send_errors)),
+                (F::CaptureDrops, number(c.capture_drops)),
+            ],
+        );
+        let mut fields = [
+            (F::RxMissing, number(c.missing)),
+            (F::RxLate, number(c.late)),
+            (F::PlcFrames, number(c.plc_frames)),
+            (F::PlaybackUnderruns, number(c.underruns)),
+            (F::RttUs, 0),
+            (F::SmoothedRttUs, 0),
+            (F::RttJitterUs, 0),
+        ];
+        let micros = |duration: Duration| duration.as_micros().min(i64::MAX as u128) as i64;
+        let len = if let Some(rtt) = quality.rtt {
+            fields[4].1 = micros(rtt.latest);
+            fields[5].1 = micros(rtt.smoothed);
+            if let Some(jitter) = rtt.jitter {
+                fields[6].1 = micros(jitter);
+                7
+            } else {
+                6
+            }
+        } else {
+            4
+        };
+        self.record(Kind::NetworkQuality, &fields[..len]);
+    }
+
     pub fn record(&self, kind: Kind, fields: &[(Field, i64)]) {
         let at = Instant::now();
         let time = SystemTime::now()
@@ -199,6 +248,32 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summaries_export_numbers_without_session_identity_or_fake_rtt() {
+        let directory = tempfile::tempdir().unwrap();
+        let recorder = Recorder::default();
+        recorder.record_quality(&crate::model::NetworkQuality {
+            session_id: "session-must-not-appear".into(),
+            audio: crate::audio::Counters {
+                missing: 3,
+                late: 1,
+                plc_frames: 3,
+                underruns: 2,
+                capture_drops: 4,
+                ..Default::default()
+            },
+            rtt: None,
+        });
+        let path = recorder.export(directory.path(), "test").unwrap();
+        let raw = std::fs::read_to_string(path).unwrap();
+        assert!(!raw.contains("session-must-not-appear"));
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["events"][0]["fields"]["capture_drops"], 4);
+        let network = &json["events"][1]["fields"];
+        assert_eq!(network["rx_missing"], 3);
+        assert_eq!(network["playback_underruns"], 2);
+        assert!(network.get("rtt_us").is_none());
+    }
     #[test]
     fn bounded_order_contention_and_only_explicit_export_writes() {
         let directory = tempfile::tempdir().unwrap();

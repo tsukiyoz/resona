@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use async_channel::{Receiver, Sender};
 use resona_client::{
     core::{Command, Core, Intent, NotificationView, Options, Reply, ResourceView, View},
-    model::{VoiceState, Workspace},
+    model::{NetworkQuality, VoiceState, Workspace},
     noise::CancellationToken,
     updates,
 };
@@ -29,6 +29,7 @@ pub enum Incoming {
     Notifications(NotificationView),
     Voice(VoiceState),
     MicrophoneTest(VoiceState),
+    NetworkQuality(Option<NetworkQuality>),
     Exited(String),
 }
 struct Request {
@@ -236,7 +237,8 @@ fn field_equal(previous: &View, next: &View, field: usize) -> bool {
         2 => previous.update == next.update,
         3 => previous.notifications == next.notifications,
         4 => previous.voice == next.voice,
-        _ => previous.microphone_test == next.microphone_test,
+        5 => previous.microphone_test == next.microphone_test,
+        _ => previous.network_quality == next.network_quality,
     }
 }
 fn field_event(next: &View, field: usize) -> Incoming {
@@ -246,7 +248,8 @@ fn field_event(next: &View, field: usize) -> Incoming {
         2 => Incoming::Update(next.update.clone()),
         3 => Incoming::Notifications(next.notifications.clone()),
         4 => Incoming::Voice(next.voice.clone()),
-        _ => Incoming::MicrophoneTest(next.microphone_test.clone()),
+        5 => Incoming::MicrophoneTest(next.microphone_test.clone()),
+        _ => Incoming::NetworkQuality(next.network_quality.clone()),
     }
 }
 fn delivered(previous: &mut View, next: &View, field: usize) {
@@ -256,7 +259,8 @@ fn delivered(previous: &mut View, next: &View, field: usize) {
         2 => previous.update = next.update.clone(),
         3 => previous.notifications = next.notifications.clone(),
         4 => previous.voice = next.voice.clone(),
-        _ => previous.microphone_test = next.microphone_test.clone(),
+        5 => previous.microphone_test = next.microphone_test.clone(),
+        _ => previous.network_quality = next.network_quality.clone(),
     }
 }
 async fn publish(
@@ -269,7 +273,7 @@ async fn publish(
     let mut cursor = 0;
     loop {
         let next = view.borrow_and_update().clone();
-        let field = (0..6).map(|offset| (cursor + offset) % 6).find(|&field| {
+        let field = (0..7).map(|offset| (cursor + offset) % 7).find(|&field| {
             initialized & (1 << field) == 0 || !field_equal(&previous, &next, field)
         });
         if let Some(field) = field {
@@ -279,7 +283,7 @@ async fn publish(
                     if result.is_err(){return;}
                     delivered(&mut previous,&next,field);
                     initialized |= 1 << field;
-                    cursor=(field+1)%6;
+                    cursor=(field+1)%7;
                 },
                 result=view.changed()=>if result.is_err(){return;},
             }
@@ -394,6 +398,7 @@ mod tests {
         });
         let initial = View {
             workspace: shared.clone(),
+            network_quality: None,
             voice: Default::default(),
             microphone_test: Default::default(),
             resources: ResourceView {
@@ -411,7 +416,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(publish(rx, tx, cancel.clone()));
         let mut fields = Vec::new();
-        for step in 1..=6 {
+        for step in 1..=7 {
             let event = tokio::time::timeout(Duration::from_secs(1), out.recv())
                 .await
                 .unwrap()
@@ -430,6 +435,7 @@ mod tests {
                 Incoming::Notifications(_) => "notifications",
                 Incoming::Voice(_) => "voice",
                 Incoming::MicrophoneTest(_) => "microphone",
+                Incoming::NetworkQuality(_) => "network",
                 event => panic!("unexpected presentation event: {event:?}"),
             });
             state.send_modify(|view| view.voice.operation = step);
@@ -442,7 +448,8 @@ mod tests {
                 "update",
                 "notifications",
                 "voice",
-                "microphone"
+                "microphone",
+                "network"
             ]
         );
         cancel.cancel();
@@ -454,6 +461,7 @@ mod tests {
         tx.send(Incoming::Voice(Default::default())).await.unwrap();
         let view = View {
             workspace: Arc::new(Default::default()),
+            network_quality: None,
             voice: Default::default(),
             microphone_test: Default::default(),
             resources: Default::default(),

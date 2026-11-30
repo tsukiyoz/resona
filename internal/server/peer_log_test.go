@@ -145,4 +145,7 @@ func TestConnectionLogsFollowRestoredAccountAndNickname(t *testing.T) {
 	if events[1]["auth_method"] != "token" || events[2]["previous_name"] != "实际昵称" {
 		t.Fatal("missing authentication/profile context")
 	}
+	if events[3]["voice_queue_overwritten"] != float64(0) || events[3]["voice_queue_expired"] != float64(0) {
+		t.Fatalf("missing numeric disconnect queue counts: %v", events[3])
+	}
 }

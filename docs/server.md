@@ -90,6 +90,8 @@ owner 可在后台“服务器设置 → 服务器连接密码”修改或随机
 原生频道命令与可选 HTTP 后台复用业务授权和校验；网页也不能绕过规则直接写 KV。
 任意 selector、逐对象 delta 和多节点管理尚未实现。见 ADR-0033、ADR-0034。
 
+管理 `/api/admin/v1/state` 的 `voice_queue_drops` 给出当前在线成员的接收侧发送队列计数之和；`members[].voice_queue_drops` 按每个连接列出。`overwritten` 表示队列满时淘汰最旧包，`expired` 表示发送前发现排队已超过 100 ms。成员离线后从汇总移除，最终计数保留在该会话的 `client disconnected` 日志（`voice_queue_overwritten`、`voice_queue_expired`）。这些数字不包含公网丢包、关闭队列时清空的内容或客户端播放断粮。计数变化不触发资源推送。
+
 ## 游客与用户
 
 所有设备先以游客连接。设备密钥仅验证连接，不代表账号或管理权限。

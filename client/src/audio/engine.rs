@@ -59,6 +59,9 @@ trait Stream: Send {
     fn pending(&self) -> usize;
     fn epoch(&mut self, epoch: u32);
     fn discard(&mut self) {}
+    fn take_underruns(&mut self) -> u64 {
+        0
+    }
     fn capture(&mut self, out: &mut Captured) -> bool;
     fn reference(&mut self, out: &mut [f32; FRAME * 2]);
     fn write(&mut self, samples: &[f32; FRAME * 2], monitor: bool) -> Result<()>;
@@ -75,6 +78,9 @@ impl Stream for Device {
     }
     fn discard(&mut self) {
         Device::discard(self)
+    }
+    fn take_underruns(&mut self) -> u64 {
+        Device::take_underruns(self)
     }
     fn capture(&mut self, out: &mut Captured) -> bool {
         Device::capture(self, out)
@@ -353,6 +359,11 @@ impl Worker {
                 .is_ok_and(|gate| (gate.route.generation, gate.route.epoch) == apply.scope)
     }
     fn publish(&mut self) {
+        self.state.counters = self
+            .pipeline
+            .as_ref()
+            .filter(|p| p.route.generation == self.state.generation)
+            .map_or_else(Counters::default, |p| p.counters.clone());
         self.state_tx.send_replace(self.state.clone());
         self.next_publish = Instant::now() + Duration::from_millis(100);
     }
@@ -438,8 +449,14 @@ impl Worker {
             || self.monitor != apply.monitor
             || self.device.is_some() != needed;
         if reopen {
-            let pipeline =
+            let mut pipeline =
                 Pipeline::new(apply.config.clone(), route.clone(), self.factory.clone())?;
+            self.collect_underruns();
+            if let Some(previous) = &self.pipeline
+                && previous.route.generation == route.generation
+            {
+                pipeline.counters = previous.counters.clone();
+            }
             *retired = true;
             self.end();
             self.device = None;
@@ -483,6 +500,7 @@ impl Worker {
             )
         };
         if let Some(route) = route {
+            self.collect_underruns();
             let mut changed = false;
             if let Some(pipeline) = &mut self.pipeline {
                 if pipeline.route.generation != route.generation {
@@ -571,10 +589,21 @@ impl Worker {
     fn tick(&mut self) -> Result<()> {
         self.tick_at(Instant::now())
     }
+    fn collect_underruns(&mut self) {
+        if let Some(device) = &mut self.device
+            && let Some(pipeline) = &mut self.pipeline
+        {
+            let count = device.take_underruns();
+            if !self.monitor && pipeline.route.channel != 0 && !pipeline.config.deafened {
+                pipeline.counters.underruns += count;
+            }
+        }
+    }
     fn tick_at(&mut self, now: Instant) -> Result<()> {
         if self.shared.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.collect_underruns();
         let Some(device) = &mut self.device else {
             return Ok(());
         };
@@ -685,7 +714,6 @@ impl Worker {
             let (local, peers) = pipeline.speaking(now);
             self.state.local_speaking = local;
             self.state.speaking_client_ids = peers.into_iter().map(|id| id.to_string()).collect();
-            self.state.counters = pipeline.counters.clone();
             self.state.error = pipeline.error();
             self.state.push_to_talk_pressed = self
                 .shared
@@ -751,6 +779,7 @@ mod tests {
     struct Playback {
         queued: usize,
         missing: usize,
+        underruns: u64,
         peak: usize,
         voiced: usize,
     }
@@ -763,6 +792,9 @@ mod tests {
             self.0.lock().unwrap().queued
         }
         fn epoch(&mut self, _: u32) {}
+        fn take_underruns(&mut self) -> u64 {
+            std::mem::take(&mut self.0.lock().unwrap().underruns)
+        }
         fn capture(&mut self, _: &mut Captured) -> bool {
             false
         }
@@ -884,6 +916,12 @@ mod tests {
                     worker.tick_at(at).unwrap();
                 }
             }
+            {
+                let mut output = playback.lock().unwrap();
+                output.underruns = 2;
+            }
+            worker.collect_underruns();
+            worker.collect_underruns();
             let output = playback.lock().unwrap();
             assert_eq!(
                 output.missing, 0,
@@ -893,6 +931,7 @@ mod tests {
             assert!(output.voiced >= 490, "decoded speech must reach the device");
             let counters = &worker.pipeline.as_ref().unwrap().counters;
             assert_eq!(counters.dropped, 0);
+            assert_eq!(counters.underruns, 2);
             assert!(counters.decoded >= u64::from(speakers) * 490);
         }
     }

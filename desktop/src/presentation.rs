@@ -3,6 +3,90 @@ use crate::{
     model::{Capabilities, ProcessorOption, Workspace},
     theme::Color,
 };
+use resona_client::model::NetworkQuality;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkLevel {
+    Unknown,
+    Good,
+    Fair,
+    Poor,
+}
+
+impl NetworkLevel {
+    pub(crate) fn style(self) -> (&'static str, Color) {
+        match self {
+            Self::Unknown => ("待采样", Color::Muted),
+            Self::Good => ("良好", Color::Success),
+            Self::Fair => ("一般", Color::Warning),
+            Self::Poor => ("较差", Color::Danger),
+        }
+    }
+}
+
+pub(crate) fn network_level(quality: Option<&NetworkQuality>) -> NetworkLevel {
+    let Some(rtt) = quality.and_then(|q| q.rtt) else {
+        return NetworkLevel::Unknown;
+    };
+    latency_level(rtt.smoothed, rtt.jitter)
+}
+
+fn latency_level(rtt: Duration, jitter: Option<Duration>) -> NetworkLevel {
+    let jitter = jitter.unwrap_or_default().as_millis();
+    match (rtt.as_millis(), jitter) {
+        (0..=80, 0..=15) => NetworkLevel::Good,
+        (0..=150, 0..=40) => NetworkLevel::Fair,
+        _ => NetworkLevel::Poor,
+    }
+}
+
+#[test]
+fn network_quality_does_not_treat_missing_data_or_local_underruns_as_latency() {
+    let mut quality = NetworkQuality::default();
+    quality.audio.underruns = 9;
+    assert_eq!(network_level(Some(&quality)), NetworkLevel::Unknown);
+    let text = network_tooltip(Some(&quality));
+    assert!(text.contains("暂无近期样本") && text.contains("播放缓冲断粮 9 次"));
+    assert!(!text.contains("0 ms"));
+    let ms = Duration::from_millis;
+    assert_eq!(latency_level(ms(80), None), NetworkLevel::Good);
+    assert_eq!(latency_level(ms(81), Some(ms(5))), NetworkLevel::Fair);
+    assert_eq!(latency_level(ms(40), Some(ms(41))), NetworkLevel::Poor);
+}
+
+pub(crate) fn network_tooltip(quality: Option<&NetworkQuality>) -> String {
+    let ms = |d: Duration| {
+        if d.is_zero() {
+            "0 ms".to_owned()
+        } else if d.as_millis() == 0 {
+            "<1 ms".to_owned()
+        } else {
+            format!("{} ms", d.as_millis())
+        }
+    };
+    let latency = quality.and_then(|q| q.rtt).map_or_else(
+        || "往返延迟：暂无近期样本".to_owned(),
+        |rtt| {
+            format!(
+                "往返 {} · 平滑 {} · 波动 {}",
+                ms(rtt.latest),
+                ms(rtt.smoothed),
+                rtt.jitter.map_or_else(|| "待采样".into(), ms)
+            )
+        },
+    );
+    quality.map_or_else(
+        || latency.clone(),
+        |q| {
+            let c = &q.audio;
+            format!(
+                "{latency}\n本次连接 · 接收缺帧 {} · 迟到 {} · 补帧 {}\n播放缓冲断粮 {} 次",
+                c.missing, c.late, c.plc_frames, c.underruns
+            )
+        },
+    )
+}
 
 pub struct ProcessorMenu {
     pub options: Vec<ProcessorOption>,

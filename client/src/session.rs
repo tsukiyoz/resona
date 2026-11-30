@@ -469,6 +469,7 @@ struct Pending {
 pub struct Handle {
     requests: mpsc::Sender<Request>,
     pub state: watch::Receiver<Snapshot>,
+    pub(crate) rtt: watch::Receiver<Option<noise::Rtt>>,
     credential: Arc<Mutex<Zeroizing<String>>>,
     saved: Arc<Mutex<Option<credentials::Receipt>>>,
 }
@@ -706,6 +707,7 @@ impl Session {
             state: state_rx.clone(),
             sequence: Arc::new(AtomicU16::new(0)),
         };
+        let rtt = conn.rtt.clone();
         let task = tokio::spawn(async move {
             let mut driver = Driver {
                 snapshot,
@@ -739,6 +741,7 @@ impl Session {
             handle: Handle {
                 requests: request_tx,
                 state: state_rx,
+                rtt,
                 credential,
                 saved,
             },

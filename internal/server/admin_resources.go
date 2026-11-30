@@ -15,13 +15,14 @@ import (
 )
 
 type AdminMember struct {
-	ID       uint16 `json:"id"`
-	Instance string `json:"instance"`
-	Identity string `json:"identity"`
-	Nickname string `json:"nickname"`
-	Channel  uint16 `json:"channel"`
-	Role     string `json:"role"`
-	Muted    bool   `json:"muted"`
+	ID              uint16            `json:"id"`
+	Instance        string            `json:"instance"`
+	Identity        string            `json:"identity"`
+	Nickname        string            `json:"nickname"`
+	Channel         uint16            `json:"channel"`
+	Role            string            `json:"role"`
+	Muted           bool              `json:"muted"`
+	VoiceQueueDrops w.VoiceQueueDrops `json:"voice_queue_drops"`
 }
 
 type AdminChannel struct {
@@ -48,6 +49,7 @@ type AdminSnapshot struct {
 	Settings           *ServerSettings          `json:"settings"`
 	Accounts           []accounts.Account       `json:"accounts"`
 	ConnectionPassword ConnectionPasswordStatus `json:"connection_password"`
+	VoiceQueueDrops    w.VoiceQueueDrops        `json:"voice_queue_drops" doc:"Sum across currently connected members"`
 }
 
 func (s *Server) adminSnapshot(identity string) AdminSnapshot {
@@ -76,7 +78,10 @@ func (s *Server) adminSnapshot(identity string) AdminSnapshot {
 		if identity == "" {
 			identity = p.identity
 		}
-		state.Members = append(state.Members, AdminMember{ID: p.member.ID, Instance: p.member.Instance, Identity: identity, Nickname: p.member.Nickname, Channel: p.member.Channel, Role: roleOf(r, p.principal()), Muted: p.member.Muted})
+		drops := p.voiceOut.Drops()
+		state.VoiceQueueDrops.Overwritten += drops.Overwritten
+		state.VoiceQueueDrops.Expired += drops.Expired
+		state.Members = append(state.Members, AdminMember{ID: p.member.ID, Instance: p.member.Instance, Identity: identity, Nickname: p.member.Nickname, Channel: p.member.Channel, Role: roleOf(r, p.principal()), Muted: p.member.Muted, VoiceQueueDrops: drops})
 	}
 	slices.SortFunc(state.Members, func(a, b AdminMember) int { return int(a.ID) - int(b.ID) })
 	return state

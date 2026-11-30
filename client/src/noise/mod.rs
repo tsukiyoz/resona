@@ -3,7 +3,7 @@
 mod crypto;
 mod transport;
 
-pub use transport::{Connection, ControlReceiver, ControlSender, VoiceReceiver, VoiceSender};
+pub use transport::{Connection, ControlReceiver, ControlSender, Rtt, VoiceReceiver, VoiceSender};
 
 use std::{fmt, io};
 

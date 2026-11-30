@@ -306,7 +306,7 @@ func (s *Server) servePeer(ctx context.Context, c w.Connection) {
 		delete(s.peers, p.member.ID)
 		s.broadcastLocked(nil)
 		s.mu.Unlock()
-		logger.Info("client disconnected", "duration_ms", time.Since(connectedAt).Milliseconds())
+		logPeerDisconnected(logger, connectedAt, p.voiceOut.Drops())
 	}()
 	for {
 		f, err := w.Read(stream)

@@ -137,7 +137,7 @@ impl Route {
             && self.self_id == other.self_id
     }
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Counters {
     pub received: u64,
@@ -147,6 +147,10 @@ pub struct Counters {
     pub sent: u64,
     pub send_errors: u64,
     pub capture_drops: u64,
+    pub missing: u64,
+    pub late: u64,
+    pub plc_frames: u64,
+    pub underruns: u64,
 }
 
 struct Jitter {
@@ -305,6 +309,9 @@ impl Pipeline {
         } else {
             route.bitrate
         })?;
+        if self.route.generation != route.generation {
+            self.counters = Counters::default();
+        }
         if changed {
             self.speakers.clear();
             self.receivers.clear();
@@ -476,10 +483,16 @@ impl Pipeline {
             speaker.jitter.reset();
             speaker.pcm.clear();
         }
+        let late = !packet.end
+            && speaker
+                .jitter
+                .expected
+                .is_some_and(|expected| (packet.sequence.wrapping_sub(expected) as i16) < 0);
         if speaker.jitter.push(packet) {
             speaker.last = at;
         } else {
             self.counters.dropped += 1;
+            self.counters.late += u64::from(late);
         }
     }
     pub fn render(&mut self, now: Instant, out: &mut [f32; FRAME * 2]) -> Result<bool> {
@@ -626,6 +639,7 @@ impl Speaker {
                     if now.saturating_duration_since(self.last) > Duration::from_millis(120) {
                         break;
                     }
+                    counters.missing += 1;
                     (None, true)
                 }
                 Pop::Packet(p) => {
@@ -637,7 +651,9 @@ impl Speaker {
                 }
             };
             let n = self.decoder.decode(data, &mut self.buffer)?;
-            if !lost {
+            if lost {
+                counters.plc_frames += (n / FRAME) as u64;
+            } else {
                 counters.decoded += 1;
                 audible |= active(&self.buffer[..n]);
             }
@@ -877,6 +893,48 @@ mod tests {
         assert!(p.render(resumed, &mut out).unwrap());
         assert!(out.iter().any(|v| v.abs() > 0.001));
         assert_eq!(p.counters.decoded, 7);
+    }
+    #[test]
+    fn missed_playout_and_late_packet_are_separate_and_reset_only_on_new_connection() {
+        let mut p = pipeline();
+        let now = Instant::now();
+        let frames = encoded();
+        for seq in [0, 2, 3] {
+            let mut input = packet(seq, false);
+            input.at = now;
+            input.data = frames[usize::from(seq)].clone();
+            p.push(
+                lifecycle::VoicePacket {
+                    generation: 3,
+                    packet: input,
+                },
+                now,
+            );
+        }
+        let mut out = [0.0; FRAME * 2];
+        p.render(now, &mut out).unwrap();
+        p.render(now + Duration::from_millis(20), &mut out).unwrap();
+        let mut late = packet(1, false);
+        late.at = now + Duration::from_millis(30);
+        late.data = frames[1].clone();
+        p.push(
+            lifecycle::VoicePacket {
+                generation: 3,
+                packet: late,
+            },
+            now + Duration::from_millis(30),
+        );
+        assert_eq!(
+            (p.counters.missing, p.counters.late, p.counters.plc_frames),
+            (1, 1, 1)
+        );
+        let mut next = p.route.clone();
+        next.epoch += 1;
+        p.route(next.clone()).unwrap();
+        assert_eq!(p.counters.late, 1);
+        next.generation += 1;
+        p.route(next).unwrap();
+        assert_eq!(p.counters, Counters::default());
     }
     #[test]
     fn gains_multiply_and_bad_packets_recover_without_affecting_other_audio() {

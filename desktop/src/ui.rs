@@ -3,7 +3,7 @@ mod details;
 mod modals;
 mod settings;
 mod sidebar;
-mod voicebar;
+pub(crate) mod voicebar;
 
 use self::chat::{SubmittedDraft, chat_retry_is_current, composer_height};
 #[cfg(test)]
@@ -94,6 +94,7 @@ fn incoming_kind(incoming: &Incoming) -> &'static str {
         Incoming::Notifications(_) => "notifications",
         Incoming::Voice(_) => "voice",
         Incoming::MicrophoneTest(_) => "microphone",
+        Incoming::NetworkQuality(_) => "network",
         Incoming::Exited(_) => "exited",
     }
 }
@@ -286,6 +287,7 @@ pub struct ResonaApp {
     core: Option<CoreClient>,
     workspace: Arc<Workspace>,
     voice: VoiceState,
+    network_quality: Option<resona_client::model::NetworkQuality>,
     microphone_test: VoiceState,
     microphone_revision: u64,
     capabilities: Capabilities,
@@ -585,6 +587,7 @@ impl ResonaApp {
             core: None,
             workspace: Arc::default(),
             voice: VoiceState::default(),
+            network_quality: None,
             microphone_test: VoiceState::default(),
             microphone_revision: 0,
             capabilities: Capabilities::default(),
@@ -1014,6 +1017,12 @@ impl ResonaApp {
             }
             Incoming::MicrophoneTest(value) => {
                 repaint = self.apply_microphone_snapshot(value, window.is_window_active());
+            }
+            Incoming::NetworkQuality(value) => {
+                let before = presentation::network_level(self.current_network_quality());
+                self.network_quality = value;
+                repaint = window.is_window_active()
+                    && before != presentation::network_level(self.current_network_quality());
             }
             Incoming::Exited(error) => {
                 if self.closing {

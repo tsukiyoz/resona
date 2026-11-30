@@ -475,3 +475,10 @@ impl Session {
         self.mode == "connected"
     }
 }
+/// Read-only measurements scoped to one authenticated connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkQuality {
+    pub session_id: String,
+    pub rtt: Option<crate::noise::Rtt>,
+    pub audio: crate::audio::Counters,
+}

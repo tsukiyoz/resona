@@ -16,7 +16,36 @@ const RETRY: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
 const MAINTENANCE: Duration = Duration::from_secs(5);
+const RTT_MAX_AGE: Duration = Duration::from_secs(30);
 const MAX_WRITE: usize = 65540;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rtt {
+    pub latest: Duration,
+    pub smoothed: Duration,
+    pub jitter: Option<Duration>,
+    pub(crate) at: Instant,
+}
+
+impl Rtt {
+    pub(crate) fn fresh(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < RTT_MAX_AGE
+    }
+
+    fn sample(previous: Option<Self>, sent: Instant, at: Instant) -> Self {
+        let latest = at.saturating_duration_since(sent);
+        let previous = previous.filter(|p| p.fresh(at));
+        Self {
+            latest,
+            smoothed: previous.map_or(latest, |p| (p.smoothed * 7 + latest) / 8),
+            jitter: previous.map(|p| {
+                let delta = p.latest.abs_diff(latest);
+                p.jitter.map_or(delta, |j| (j * 7 + delta) / 8)
+            }),
+            at,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Life {
@@ -43,6 +72,7 @@ pub struct Connection {
     pub control_rx: ControlReceiver,
     pub voice_tx: VoiceSender,
     pub voice_rx: VoiceReceiver,
+    pub(crate) rtt: watch::Receiver<Option<Rtt>>,
     binding: [u8; 32],
     life: Life,
     task: Option<JoinHandle<()>>,
@@ -168,6 +198,7 @@ impl Connection {
     fn start(socket: UdpSocket, tx: SendKeys, rx: ReceiveKeys, binding: [u8; 32]) -> Self {
         let cancel = CancellationToken::new();
         let (error_tx, error) = watch::channel(None);
+        let (rtt_tx, rtt) = watch::channel(None);
         let life = Life { cancel, error };
         let (writes, requests) = mpsc::channel(1);
         let (control_out, control_in) = mpsc::channel(32);
@@ -188,6 +219,8 @@ impl Connection {
             last_receive: now,
             last_send: now,
             maintenance: now + MAINTENANCE,
+            rtt: rtt_tx,
+            latest_rtt: None,
             cancel: life.cancel.clone(),
         };
         let token = life.cancel.clone();
@@ -215,6 +248,7 @@ impl Connection {
                 life: life.clone(),
             },
             binding,
+            rtt,
             life,
             task: Some(task),
         }
@@ -398,6 +432,7 @@ struct PendingWrite {
     next: Instant,
     limit: Instant,
     retry: Duration,
+    rtt_sent: Option<Instant>,
 }
 
 struct Worker {
@@ -414,6 +449,8 @@ struct Worker {
     last_receive: Instant,
     last_send: Instant,
     maintenance: Instant,
+    rtt: watch::Sender<Option<Rtt>>,
+    latest_rtt: Option<Rtt>,
     cancel: CancellationToken,
 }
 
@@ -456,7 +493,7 @@ impl Worker {
                 request = self.requests.recv(), if self.pending.is_none() => {
                     let request = request.ok_or(Error::Closed)?;
                     self.pending = Some(PendingWrite { limit: request.deadline.min(Instant::now() + WRITE_TIMEOUT),
-                        request, offset: 0, length: 0, sequence: 0, next: Instant::now(), retry: RETRY });
+                        request, offset: 0, length: 0, sequence: 0, next: Instant::now(), retry: RETRY, rtt_sent: None });
                     self.start_chunk().await?;
                 }
                 received = self.socket.recv(&mut buffer) => {
@@ -500,6 +537,15 @@ impl Worker {
             }
         }
         if now >= self.maintenance {
+            self.latest_rtt = self.latest_rtt.filter(|sample| sample.fresh(now));
+            self.rtt.send_if_modified(|sample| {
+                if *sample != self.latest_rtt {
+                    *sample = self.latest_rtt;
+                    true
+                } else {
+                    false
+                }
+            });
             if now.duration_since(self.last_receive) >= Duration::from_secs(30) {
                 return Err(Error::IdleTimeout);
             }
@@ -523,6 +569,7 @@ impl Worker {
         p.sequence = self.write_sequence;
         p.length = (p.request.data.len() - p.offset).min(MAX_CHUNK);
         p.retry = RETRY;
+        p.rtt_sent = None;
         p.limit = p.request.deadline.min(Instant::now() + WRITE_TIMEOUT);
         if Instant::now() >= p.limit {
             return Err(Error::Timeout);
@@ -536,7 +583,10 @@ impl Worker {
         bytes[..4].copy_from_slice(&p.sequence.to_be_bytes());
         bytes[4..4 + p.length].copy_from_slice(&p.request.data[p.offset..p.offset + p.length]);
         let n = p.length + 4;
-        p.next = Instant::now() + p.retry;
+        let now = Instant::now();
+        // Only a first transmission has an unambiguous ACK round trip.
+        p.rtt_sent = (p.retry == RETRY).then_some(now);
+        p.next = now + p.retry;
         p.retry = (p.retry * 2).min(Duration::from_secs(1));
         self.send(CONTROL, &bytes[..n]).await
     }
@@ -587,6 +637,14 @@ impl Worker {
                     .is_some_and(|p| sequence == p.sequence)
                 {
                     let p = self.pending.as_mut().unwrap();
+                    if let Some(sent) = p.rtt_sent.take() {
+                        let first = self.latest_rtt.is_none();
+                        self.latest_rtt = Some(Rtt::sample(self.latest_rtt, sent, Instant::now()));
+                        // Initial sample immediately; coalesce busy control traffic on maintenance.
+                        if first {
+                            self.rtt.send_replace(self.latest_rtt);
+                        }
+                    }
                     p.offset += p.length;
                     if p.offset == p.request.data.len() {
                         let done = self.pending.take().unwrap();
@@ -614,6 +672,60 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtt_smooths_fresh_samples_without_carrying_expired_history() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let first = Rtt::sample(None, start, start + ms(40));
+        assert_eq!(first.jitter, None);
+        let second = Rtt::sample(Some(first), start + ms(50), start + ms(170));
+        assert_eq!(
+            (second.latest, second.smoothed, second.jitter),
+            (ms(120), ms(50), Some(ms(80)))
+        );
+        let later = second.at + RTT_MAX_AGE;
+        assert!(!second.fresh(later));
+        let after_gap = Rtt::sample(Some(second), later, later + ms(10));
+        assert_eq!((after_gap.smoothed, after_gap.jitter), (ms(10), None));
+    }
+
+    #[tokio::test]
+    async fn ack_after_retransmission_completes_write_without_an_rtt_sample() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let mut peer_tx = SendKeys::new(&[9; 32], Instant::now());
+        let mut peer_rx = ReceiveKeys::new(&[7; 32]);
+        let conn = Connection::start(
+            a,
+            SendKeys::new(&[7; 32], Instant::now()),
+            ReceiveKeys::new(&[9; 32]),
+            [0; 32],
+        );
+        let cancel = CancellationToken::new();
+        let limit = Instant::now() + Duration::from_secs(3);
+        let write = conn.control_tx.write(b"test", limit, &cancel);
+        let acknowledge = async {
+            let mut bytes = [0; MAX_PACKET + 1];
+            for _ in 0..2 {
+                let n = timeout(Duration::from_secs(2), b.recv(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let packet = peer_rx.decode(&bytes[..n], Instant::now()).unwrap();
+                assert_eq!(packet.kind, CONTROL);
+                assert_eq!(&packet.body()[..4], &1_u32.to_be_bytes());
+            }
+            let packet = peer_tx.encode(ACK, &1_u32.to_be_bytes()).unwrap();
+            b.send(packet.as_slice()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(write, acknowledge);
+        result.unwrap();
+        assert!(conn.rtt.borrow().is_none());
+        conn.close().await;
+    }
 
     #[tokio::test]
     async fn simultaneous_rekey_keeps_control_and_voice_alive() {
@@ -656,6 +768,7 @@ mod tests {
             .write(b"still authenticated", deadline, &cancel)
             .await
             .unwrap();
+        assert!(left.rtt.borrow().is_some());
         let mut data = [0; 19];
         assert_eq!(
             right

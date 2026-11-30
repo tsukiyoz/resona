@@ -280,7 +280,7 @@ mod tests {
                 Color::Success,
                 Color::Speaking,
             ] {
-                for surface in [Color::Canvas, Color::Panel, Color::Raised] {
+                for surface in [Color::Canvas, Color::Panel, Color::Raised, Color::Toolbar] {
                     assert!(
                         contrast(role.palette(light), surface.palette(light)) >= 4.5,
                         "{role:?} on {surface:?}, light={light}"

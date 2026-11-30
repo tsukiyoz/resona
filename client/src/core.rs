@@ -26,6 +26,7 @@ pub type Result<T> = std::result::Result<T, String>;
 pub struct View {
     pub workspace: Arc<model::Workspace>,
     pub voice: model::VoiceState,
+    pub network_quality: Option<model::NetworkQuality>,
     pub microphone_test: model::VoiceState,
     pub resources: ResourceView,
     pub update: updates::Status,
@@ -81,6 +82,7 @@ struct Local {
     preferences: audio::Config,
     monitor_restore: Option<audio::Config>,
     ready_generation: Option<u64>,
+    quality_published_at: Option<tokio::time::Instant>,
     closing: bool,
 }
 struct App {
@@ -189,6 +191,7 @@ impl Core {
         let (publish, view) = watch::channel(View {
             workspace: Arc::new(projection.workspace.clone()),
             voice: model::VoiceState::default(),
+            network_quality: None,
             microphone_test: model::VoiceState::default(),
             resources: ResourceView {
                 status: resources::Status {
@@ -212,6 +215,7 @@ impl Core {
                 },
                 monitor_restore: None,
                 ready_generation: None,
+                quality_published_at: None,
                 closing: false,
             }),
             credentials,
@@ -271,9 +275,11 @@ async fn run(
     let mut audio = app.audio.state.clone();
     let mut resource = observer.status.clone();
     let mut observed: Option<watch::Receiver<session::Snapshot>> = None;
+    let mut rtt = None::<watch::Receiver<Option<crate::noise::Rtt>>>;
     let mut generation = u64::MAX;
     let mut started_generation = None;
     let mut previous_mode = lifecycle::Mode::Offline;
+    let mut previous_connection = None::<lifecycle::State>;
     let mut monitor_scope = (0, 0);
     let mut jobs = tokio::task::JoinSet::new();
     app.recorder.record(diagnostics::Kind::Started, &[]);
@@ -281,6 +287,11 @@ async fn run(
         tokio::select! { biased;
             _=app.cancel.cancelled()=>break,
             result=life.changed()=>{if result.is_err(){break;} let current=life.borrow_and_update().clone();
+                if previous_connection.as_ref().is_some_and(|old| current.mode != lifecycle::Mode::Connected || old.generation != current.generation)
+                    && let Some(quality)=previous_connection.take().and_then(|old| App::quality(&old, &audio.borrow())) {
+                    app.recorder.record_quality(&quality);
+                }
+                if current.mode==lifecycle::Mode::Connected {previous_connection=Some(current.clone());}
                 if current.mode!=previous_mode {
                     let kind=match current.mode {lifecycle::Mode::Connected=>diagnostics::Kind::ConnectionEstablished,lifecycle::Mode::Reconnecting=>diagnostics::Kind::ConnectionLost,lifecycle::Mode::Failed=>diagnostics::Kind::ConnectionFailed,lifecycle::Mode::Offline=>diagnostics::Kind::ConnectionCancelled,_=>diagnostics::Kind::ConnectionRequested};
                     app.recorder.record(kind,&[(diagnostics::Field::Generation,current.generation as i64),(diagnostics::Field::Attempt,current.attempt.into())]);previous_mode=current.mode;
@@ -290,6 +301,7 @@ async fn run(
                     app.lock().ready_generation=None; }
                 if current.mode==lifecycle::Mode::Connected && started_generation!=Some(current.generation){started_generation=Some(current.generation);observed=current.connection.as_ref().map(|c|c.state.clone());
                     let worker=app.clone();let expected=current.generation;jobs.spawn(async move{worker.start_connected(expected).await;}); }
+                rtt=current.connection.as_ref().filter(|_|current.mode==lifecycle::Mode::Connected).map(|c|c.rtt.clone());
                 app.refresh(true);
             },
             result=async{match &mut observed{Some(rx)=>rx.changed().await,None=>std::future::pending().await}}=>{
@@ -299,6 +311,10 @@ async fn run(
                 monitor_scope=scope;app.refresh(true);
             },
             result=audio.changed()=>{if result.is_err(){break;} app.refresh(false);},
+            result=async{match &mut rtt{Some(rx)=>rx.changed().await,None=>std::future::pending().await}}=>{
+                if result.is_err(){rtt=None;}
+                if app.interest.borrow().active { app.refresh(false); }
+            },
             result=resource.changed()=>{if result.is_err(){break;} let status=resource.borrow_and_update().clone();
                 app.refresh(true);
                 app.publish.send_modify(|v| {
@@ -354,6 +370,21 @@ impl App {
     fn workspace(&self) -> Reply {
         Reply::Workspace(self.publish.borrow().workspace.clone())
     }
+    fn quality(life: &lifecycle::State, state: &audio::State) -> Option<model::NetworkQuality> {
+        let conn = life
+            .connection
+            .as_ref()
+            .filter(|_| life.mode == lifecycle::Mode::Connected)?;
+        Some(model::NetworkQuality {
+            session_id: life.session_id.clone(),
+            rtt: (*conn.rtt.borrow()).filter(|rtt| rtt.fresh(tokio::time::Instant::now())),
+            audio: if life.generation == state.generation {
+                state.counters.clone()
+            } else {
+                Default::default()
+            },
+        })
+    }
     fn refresh(&self, workspace: bool) {
         let mut local = self.lock();
         let (life, snapshot) = self.snapshot();
@@ -404,6 +435,26 @@ impl App {
             voice.active = false;
         }
         self.publish.send_modify(|v| {
+            if life.mode != lifecycle::Mode::Connected || local.closing {
+                v.network_quality = None;
+            } else if present {
+                let now = tokio::time::Instant::now();
+                let rtt = life
+                    .connection
+                    .as_ref()
+                    .and_then(|c| *c.rtt.borrow())
+                    .filter(|rtt| rtt.fresh(now));
+                if v.network_quality
+                    .as_ref()
+                    .is_none_or(|q| q.session_id != life.session_id || q.rtt != rtt)
+                    || local
+                        .quality_published_at
+                        .is_none_or(|at| now - at >= Duration::from_secs(1))
+                {
+                    v.network_quality = Self::quality(&life, &state);
+                    local.quality_published_at = Some(now);
+                }
+            }
             if workspace && (present || critical) {
                 local.projection.workspace.revision =
                     local.projection.workspace.revision.wrapping_add(1);
@@ -1092,19 +1143,10 @@ impl App {
                 Ok(Reply::Done)
             }
             ExportDiagnostics => {
-                let counters = self.audio.state.borrow().counters.clone();
-                use diagnostics::Field as F;
-                self.recorder.record(
-                    diagnostics::Kind::VoiceCounters,
-                    &[
-                        (F::Received, counters.received as i64),
-                        (F::Dropped, counters.dropped as i64),
-                        (F::Decoded, counters.decoded as i64),
-                        (F::DecodeErrors, counters.decode_errors as i64),
-                        (F::Sent, counters.sent as i64),
-                        (F::SendErrors, counters.send_errors as i64),
-                    ],
-                );
+                let life = self.life.state.borrow().clone();
+                if let Some(quality) = Self::quality(&life, &self.audio.state.borrow()) {
+                    self.recorder.record_quality(&quality);
+                }
                 let recorder = self.recorder.clone();
                 let version = self.options.info.version.clone();
                 tokio::task::spawn_blocking(move || {

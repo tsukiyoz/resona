@@ -250,7 +250,21 @@ impl Render for Showcase {
                             .flex_col()
                             .gap_4()
                             .child("成员状态")
-                            .child(members),
+                            .child(members)
+                            .child(div().text_xs().child("网络质量 · 演示"))
+                            .children(
+                                [
+                                    ("quality-unknown", presentation::NetworkLevel::Unknown),
+                                    ("quality-good", presentation::NetworkLevel::Good),
+                                    ("quality-fair", presentation::NetworkLevel::Fair),
+                                    ("quality-poor", presentation::NetworkLevel::Poor),
+                                ]
+                                .map(|(id, level)| {
+                                    crate::ui::voicebar::network_indicator(id, level, |_| {
+                                        "本地演示，未测量网络".into()
+                                    })
+                                }),
+                            ),
                     )
                     .child(
                         div()

@@ -3,6 +3,7 @@ package nativewire
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,10 +22,10 @@ func SendVoiceQueue(c Connection, queue <-chan QueuedVoice) {
 		case packet, ok := <-queue:
 			return packet, ok
 		}
-	})
+	}, nil)
 }
 
-func sendVoiceSource(c Connection, next func(context.Context) (QueuedVoice, bool)) {
+func sendVoiceSource(c Connection, next func(context.Context) (QueuedVoice, bool), expired *atomic.Uint64) {
 	ctx := c.Context()
 	guard := newVoiceSendGuard(c, 250*time.Millisecond)
 	defer guard.stop()
@@ -34,6 +35,9 @@ func sendVoiceSource(c Connection, next func(context.Context) (QueuedVoice, bool
 			return
 		}
 		if time.Since(packet.At) > 100*time.Millisecond {
+			if expired != nil {
+				expired.Add(1)
+			}
 			continue
 		}
 		if !guard.begin() {

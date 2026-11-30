@@ -1,5 +1,6 @@
 use super::details::step_playback_volume;
 use super::*;
+use gpui_kit::App;
 
 #[derive(Clone, Copy)]
 pub(super) enum VoiceIcon {
@@ -31,7 +32,39 @@ pub(super) enum DeviceMenu {
     Output,
 }
 
+pub(crate) fn network_indicator(
+    id: &'static str,
+    level: presentation::NetworkLevel,
+    detail: impl Fn(&App) -> String + 'static,
+) -> impl IntoElement {
+    let (label, accent) = level.style();
+    div()
+        .id(id)
+        .w(rems(54. / 14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(color(Color::Text))
+        .child(
+            div()
+                .size(px(6.))
+                .flex_none()
+                .rounded_full()
+                .bg(color(accent)),
+        )
+        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(detail(cx)).build(window, cx))
+}
+
 impl ResonaApp {
+    pub(super) fn current_network_quality(&self) -> Option<&resona_client::model::NetworkQuality> {
+        self.network_quality.as_ref().filter(|q| {
+            self.workspace.connected() && !self.closing && q.session_id == self.workspace.session.id
+        })
+    }
     pub(super) fn flush_queued_voice(&mut self, cx: &mut Context<Self>) {
         if self.closing
             || self.voice.busy
@@ -464,6 +497,20 @@ impl ResonaApp {
                         }
                     }),
             )
+            .when(connected && !self.closing, |bar| {
+                let view = view.downgrade();
+                bar.child(network_indicator(
+                    "voice-network",
+                    presentation::network_level(self.current_network_quality()),
+                    move |cx| {
+                        let view = view.upgrade();
+                        presentation::network_tooltip(
+                            view.as_ref()
+                                .and_then(|v| v.read(cx).current_network_quality()),
+                        )
+                    },
+                ))
+            })
             .child(
                 Button::new("audio-settings")
                     .icon(IconName::Settings2)

@@ -28,6 +28,9 @@ func TestVoiceRingOverwritesOldestAndReleasesReferences(t *testing.T) {
 	q.Push(QueuedVoice{Data: []byte{11}})
 	q.Close()
 	q.Close()
+	if got := q.Drops(); got != (VoiceQueueDrops{Overwritten: 7}) {
+		t.Fatalf("drops after close: %+v", got)
+	}
 	if q.Push(QueuedVoice{}) {
 		t.Fatal("accepted after close")
 	}
@@ -96,6 +99,9 @@ func TestVoiceRingWorkerFreshnessAndStall(t *testing.T) {
 		done := make(chan struct{})
 		go func() { defer close(done); SendVoiceRing(c, q) }()
 		awaitVoiceWorker(t, done)
+		if got := q.Drops(); got != (VoiceQueueDrops{Expired: 1}) {
+			t.Fatalf("drops after send: %+v", got)
+		}
 		if q.Push(QueuedVoice{}) {
 			t.Fatal("worker left queue open")
 		}

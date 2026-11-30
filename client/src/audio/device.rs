@@ -45,6 +45,7 @@ unsafe extern "C" {
     fn ra_device_close(device: *mut c_void);
     fn ra_device_failed(device: *mut c_void) -> c_int;
     fn ra_device_pending(device: *mut c_void) -> u32;
+    fn ra_device_underruns(device: *mut c_void) -> u64;
     fn ra_device_epoch(device: *mut c_void, epoch: u32);
     fn ra_device_discard(device: *mut c_void);
     fn ra_device_capture(device: *mut c_void, out: *mut Captured) -> c_int;
@@ -77,6 +78,7 @@ extern "C" fn listed(
 pub struct Device {
     handle: NonNull<c_void>,
     _wake: Box<Thread>,
+    last_underruns: u64,
 }
 // Only the audio worker accesses the handle; native callbacks own the other
 // side of each SPSC ring. Device is deliberately not Sync.
@@ -119,6 +121,7 @@ impl Device {
         Ok(Self {
             handle,
             _wake: wake,
+            last_underruns: 0,
         })
     }
     pub fn failed(&self) -> bool {
@@ -126,6 +129,10 @@ impl Device {
     }
     pub fn pending(&self) -> usize {
         unsafe { ra_device_pending(self.handle.as_ptr()) as usize }
+    }
+    pub fn take_underruns(&mut self) -> u64 {
+        let count = unsafe { ra_device_underruns(self.handle.as_ptr()) };
+        count.wrapping_sub(std::mem::replace(&mut self.last_underruns, count))
     }
     pub fn epoch(&mut self, epoch: u32) {
         unsafe { ra_device_epoch(self.handle.as_ptr(), epoch) };

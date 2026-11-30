@@ -20,8 +20,11 @@ func TestAdminOpenAPI(t *testing.T) {
 		t.Fatalf("spec: %d %v", got.Code, got.Header())
 	}
 	var spec struct {
-		OpenAPI string `json:"openapi"`
-		Paths   map[string]map[string]struct {
+		OpenAPI    string `json:"openapi"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
+		Paths map[string]map[string]struct {
 			ID          string                     `json:"operationId"`
 			Security    []map[string][]string      `json:"security"`
 			RequestBody json.RawMessage            `json:"requestBody"`
@@ -81,6 +84,12 @@ func TestAdminOpenAPI(t *testing.T) {
 	}
 	if !bytes.Contains(patch.RequestBody, []byte("AdminChannelInput")) || !bytes.Contains(patch.Responses["409"], []byte("AdminErrorBody")) || !bytes.Contains(state.Responses["200"], []byte("AdminSnapshot")) {
 		t.Fatal("missing request or response schema")
+	}
+	for _, typ := range []string{"AdminSnapshot", "AdminMember"} {
+		if !bytes.Contains(spec.Components.Schemas[typ], []byte(`"voice_queue_drops":{"$ref":"#/components/schemas/VoiceQueueDrops"`)) &&
+			!bytes.Contains(spec.Components.Schemas[typ], []byte(`"#/components/schemas/VoiceQueueDrops"`)) {
+			t.Fatalf("%s is missing queue counters: %s", typ, spec.Components.Schemas[typ])
+		}
 	}
 
 	got = adminRequest(a, "GET", "/state", "", "", cookie)
