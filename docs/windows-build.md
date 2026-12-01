@@ -2,7 +2,7 @@
 
 ## 最省事：下载云端构建
 
-打开仓库 **Actions -> Windows build**，选择成功的构建，在 **Artifacts** 下载 `Resona-<version>-win-x64-<commit>`，解压后再解压其中的 `Resona-win-x64.zip`，运行 `resona-desktop.exe`。不需要在自己电脑安装 Go、Rust 或 GCC。也可点击 **Run workflow** 手动构建指定分支；正式 tag 发布会调用该工作流，普通 main 推送不构建产品包。只有 workflow 已推送且运行成功后才会出现产物；构建成功不代表麦克风、显卡和游戏后台已实机验收。
+打开仓库 **Actions -> Windows build**，选择成功的构建，在 **Artifacts** 下载 `Resona-<version>-win-x64-<commit>`，解压后再解压其中的 `Resona-win-x64.zip`，运行 `resona-desktop.exe`，不需要在本地安装 Go、Rust 或 GCC。也可点击 **Run workflow** 手动构建指定分支；正式 tag 发布会调用该工作流，普通 main 推送不构建安装包。
 
 同次构建还提供独立的 `win-x64-installer-unsigned` artifact，其中 `Resona-Setup-unsigned.exe` 用于安装，`Resona-full.nupkg` 是应用内更新使用的完整包，不需要用户手动打开。安装器目前没有 Authenticode，Windows 可能显示未知发布者或 SmartScreen 提示。便携版只打开发布页手动更新；安装版在“设置 → 关于”提供下载、取消及确认重启更新。手动分支构建带 `-dev`，可以验收安装，但不检查正式更新频道。完整流程与双版本验收见 [更新说明](updates.md)。
 
@@ -18,17 +18,17 @@
 .\build-windows.cmd
 ```
 
-脚本自动初始化 VS 环境、执行 Go 参考/Rust 产品测试、构建固定版本的静态 Opus、进程内 Rust 桌面和 WebRTC/RNNoise 动态库，生成 `desktop/dist/Resona-win-x64.zip`。不必手动切换工具链。MSYS2 自定义路径可用 `build-windows.cmd -Msys2Root D:\msys64`；本地快速构建可加 `-SkipTests`，CI 默认执行测试。缺少工具时会报告具体项目；脚本不会擅自安装 Visual Studio 或修改系统环境。
+脚本自动初始化 VS 环境、执行 Go 参考/Rust 产品测试、构建固定版本的静态 Opus、进程内 Rust 桌面和 WebRTC/RNNoise 动态库，生成 `desktop/dist/Resona-win-x64.zip`。不必手动切换工具链。MSYS2 自定义路径可用 `build-windows.cmd -Msys2Root D:\msys64`；本地快速构建可加 `-SkipTests`，CI 默认执行测试；缺少依赖时会明确指出具体缺失的工具项。
 
 WebRTC 的 Abseil 对象文件名较长，MinGW 归档工具需要短构建目录。CI 使用 `RUNNER_TEMP/3a`，本地默认 `build/3a`；完整路径必须不含空格且不超过 30 字符，否则请传入例如 `build-windows.cmd -NativeTargetDirectory C:\resona-3a` 的可写短路径。该目录保留 Cargo 构建缓存，位于仓库外时不由 `make clean` 清理。
 
 Windows 图标由 `desktop/build.rs` 编译资源 ID 1，GPUI 原生窗口和 EXE 使用同一资源。打包时验证 GUI 子系统及 16/32/48/256 像素图标可加载。唯一图形母版是 `desktop/assets/resona.svg`，界面直接使用 SVG；PNG/ICO 是系统所需的派生产物。修改母版后，在安装了 `rsvg-convert` 的开发机器上运行 `go run ./tools/appicon` 更新各主题和尺寸并一并提交。普通 Windows 构建使用已提交资源，不需安装图像工具；旧 PNG 母版和界面专用 PNG 已移除。
 
-CI 另启用 `RESONA_CREDENTIAL_INTEGRATION=1`，对随机生成的独立 Credential Manager 条目执行写入/读取/更新/删除测试，不使用用户书签。macOS 交叉编译不能替代该原生测试；系统桌面的任务栏/Alt+Tab 图标及密码重启后连接仍需 Windows 验收。
+CI 另启用 `RESONA_CREDENTIAL_INTEGRATION=1`，对随机生成的独立 Credential Manager 条目执行写入/读取/更新/删除测试，不使用用户书签。任务栏/Alt+Tab 图标及记住密码重启后重连仍需在 Windows 实机确认。
 
-云端与本地共用同一个脚本。当前方案使用 Windows 原生构建机，未提供 Linux Docker 交叉构建：Rust MSVC 和 Windows SDK 仍需 Windows 工具链，容器不会自动消除这部分要求。
+云端与本地共用同一个脚本。当前采用 Windows 原生构建机（Rust MSVC 与 Windows SDK 依赖 Windows 原生工具链），未提供 Linux Docker 交叉编译。
 
-构建当前 GPUI 客户端，不需要 Node.js、npm、Wails 或 WebView2。请在 Windows 本机执行，下面所有项目命令均从仓库根目录运行。当前 macOS 已验证；Windows 本机构建、设备、后台按键及游戏负载仍待实测，不将脚本存在等同于 Windows 验收通过。
+构建当前 GPUI 客户端，不需要 Node.js、npm、Wails 或 WebView2。请在 Windows 本机执行，下面所有项目命令均从仓库根目录运行；音频设备、后台按键及游戏负载需在 Windows 实机上实测验证。
 
 ## 一次性准备
 
@@ -56,7 +56,7 @@ git pull --ff-only origin main
 .\desktop\dist\Resona-win-x64\resona-desktop.exe
 ```
 
-仅对上述本次脚本进程使用 ExecutionPolicy Bypass，不修改系统执行策略。若企业策略禁止执行脚本，按组织允许的方式运行，不修改企业策略。
+建议仅在本次脚本调用临时使用 `ExecutionPolicy Bypass`；若受企业组策略限制，按内部允许的方式执行即可。
 
 输出目录：`desktop/dist/Resona-win-x64/`。保留 `resona-desktop.exe` 和 `resona_webrtc_apm.dll` 在同一目录；没有 core 子进程。首次构建需要下载和编译较多依赖。CI 在清空 MSYS2 的 PATH 后运行 Rust 原生处理器测试，防止漏打包 DLL 依赖。
 
@@ -74,7 +74,7 @@ $version = 'v' + (Get-Content -Raw VERSION).Trim()
 
 ## 运行与问题定位
 
-- Windows 使用 ACL，Go 的 `0600/0700` 模式位不代表 Windows 的访问隔离；当前文件继承所在用户目录的 ACL。权限位断言仅在 Unix 平台执行，Windows 仍运行持久化、并发身份加载及缓存行为测试。身份文件在发布前同步内容，Windows 跳过不支持的目录同步，因此不承诺断电时目录元数据的持久化。
+- Windows 文件权限继承所在用户目录 ACL，不使用 POSIX `0600/0700` 模式位。权限位断言仅在 Unix 平台执行，Windows 仍运行持久化、并发身份加载及缓存行为测试；身份文件在写入后同步文件内容。
 - Opus/SpeexDSP/miniaudio 静态链接，3A DLL 的 GCC/C++ 运行库静态链接；许可文件随包附带。目标机可能仍需 Microsoft Visual C++ 2015-2022 x64 Redistributable。尚未完成干净 Windows 机器验收；如报告缺少运行库，应检查 exe/DLL 依赖，不从不明网站下载 DLL。
 - `gcc not found`：核对 UCRT64 安装路径与 CC。`link.exe`/Windows SDK 错误：确认使用 VS Developer PowerShell 和 MSVC Rust，且已经清除 CC/CXX 的 GCC 覆盖。不要将 MSYS2 的 `usr/bin` 放到 MSVC 链接器前面。
 - 更新显卡驱动；当前 GPUI Windows 后端使用 Direct3D 11。首次先测试离线界面和本地麦克风回放，按系统提示授权麦克风。

@@ -8,7 +8,7 @@
 | `client/` | UI 无关 Rust 核心：会话/重连、资源、书签/凭据、聊天、音频、诊断与签名更新 |
 | `client/src/audio` / `native/client-audio` | 设备回调环、Opus、抖动/混音、帧边界 DSP 与提示音 |
 | `native/webrtc-apm` | 可选 WebRTC/RNNoise C ABI 动态库，与客户端同进程 |
-| `native/speexdsp` / `client/assets/sounds` | 共享 SpeexDSP 原生源码及客户端提示音，不依赖 Go 客户端目录 |
+| `native/speexdsp` / `client/assets/sounds` | 共享 SpeexDSP 原生源码及客户端提示音 |
 | `tools/listening-bot` | 复用正式 Rust 会话、DSP 和 Opus 的本地试听工具；Go helper 只启动隔离服务器 |
 | `internal/updates` | Go 发布工具的签名清单与发布包身份校验 |
 | `internal/nativewire` | Protobuf 控制帧及固定语音头 |
