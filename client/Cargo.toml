@@ -1,6 +1,6 @@
 [package]
 name = "resona-client"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 publish = false
 description = "UI-independent in-process Resona client core"
