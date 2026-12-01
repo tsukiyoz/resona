@@ -267,8 +267,8 @@ func (c *Conn) receive(packet []byte) {
 			}
 		}
 	case ping:
-		if len(body) == 0 {
-			_ = c.send(pong, nil)
+		if len(body) == 0 || len(body) == 8 {
+			_ = c.send(pong, body)
 		}
 	case pong:
 	case closing:

@@ -16,6 +16,7 @@ const RETRY: Duration = Duration::from_millis(200);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
 const MAINTENANCE: Duration = Duration::from_secs(5);
+const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const RTT_MAX_AGE: Duration = Duration::from_secs(30);
 const MAX_WRITE: usize = 65540;
 
@@ -196,6 +197,16 @@ impl Connection {
     }
 
     fn start(socket: UdpSocket, tx: SendKeys, rx: ReceiveKeys, binding: [u8; 32]) -> Self {
+        Self::start_at(socket, tx, rx, binding, Instant::now())
+    }
+
+    fn start_at(
+        socket: UdpSocket,
+        tx: SendKeys,
+        rx: ReceiveKeys,
+        binding: [u8; 32],
+        now: Instant,
+    ) -> Self {
         let cancel = CancellationToken::new();
         let (error_tx, error) = watch::channel(None);
         let (rtt_tx, rtt) = watch::channel(None);
@@ -204,7 +215,6 @@ impl Connection {
         let (control_out, control_in) = mpsc::channel(32);
         let (voice_out, voice_in) = mpsc::channel(4);
         let (voice_send, voice_requests) = mpsc::channel(4);
-        let now = Instant::now();
         let mut worker = Worker {
             socket,
             tx,
@@ -219,6 +229,8 @@ impl Connection {
             last_receive: now,
             last_send: now,
             maintenance: now + MAINTENANCE,
+            next_ping_id: 0,
+            ping_probe: None,
             rtt: rtt_tx,
             latest_rtt: None,
             cancel: life.cancel.clone(),
@@ -449,6 +461,8 @@ struct Worker {
     last_receive: Instant,
     last_send: Instant,
     maintenance: Instant,
+    next_ping_id: u64,
+    ping_probe: Option<(u64, Instant)>,
     rtt: watch::Sender<Option<Rtt>>,
     latest_rtt: Option<Rtt>,
     cancel: CancellationToken,
@@ -552,8 +566,18 @@ impl Worker {
             if let Some(p) = self.tx.refresh(now)? {
                 self.send_packet(p).await?;
             }
-            if now.duration_since(self.last_send) >= Duration::from_secs(10) {
-                self.send(PING, &[]).await?;
+            let need_keepalive = now.duration_since(self.last_send) >= RTT_PROBE_INTERVAL;
+            let need_rtt_probe = self.latest_rtt.is_none_or(|sample| {
+                now.saturating_duration_since(sample.at) >= RTT_PROBE_INTERVAL
+            }) && self
+                .ping_probe
+                .is_none_or(|(_, sent)| now.saturating_duration_since(sent) >= RTT_PROBE_INTERVAL);
+            if need_keepalive || need_rtt_probe {
+                self.next_ping_id = self.next_ping_id.wrapping_add(1);
+                let id = self.next_ping_id;
+                let sent = Instant::now();
+                self.ping_probe = Some((id, sent));
+                self.send(PING, &id.to_be_bytes()).await?;
             }
             self.maintenance = now + MAINTENANCE;
         }
@@ -638,10 +662,10 @@ impl Worker {
                 {
                     let p = self.pending.as_mut().unwrap();
                     if let Some(sent) = p.rtt_sent.take() {
-                        let first = self.latest_rtt.is_none();
+                        let publish_now = self.rtt.borrow().is_none();
                         self.latest_rtt = Some(Rtt::sample(self.latest_rtt, sent, Instant::now()));
                         // Initial sample immediately; coalesce busy control traffic on maintenance.
-                        if first {
+                        if publish_now {
                             self.rtt.send_replace(self.latest_rtt);
                         }
                     }
@@ -654,8 +678,21 @@ impl Worker {
                     }
                 }
             }
+            PONG if body.len() == 8 => {
+                let id = u64::from_be_bytes(body.try_into().unwrap());
+                if let Some((expected, sent)) = self.ping_probe
+                    && id == expected
+                {
+                    self.ping_probe = None;
+                    let now = Instant::now();
+                    if now.saturating_duration_since(sent) < RTT_MAX_AGE {
+                        self.latest_rtt = Some(Rtt::sample(self.latest_rtt, sent, now));
+                        self.rtt.send_replace(self.latest_rtt);
+                    }
+                }
+            }
             ACK | PONG => {}
-            PING if body.is_empty() => self.send(PONG, &[]).await?,
+            PING if body.is_empty() || body.len() == 8 => self.send(PONG, body).await?,
             PING => {}
             CLOSE if body.len() == 8 => {
                 return Err(Error::RemoteClosed(u64::from_be_bytes(
@@ -795,5 +832,92 @@ mod tests {
         assert_eq!(&back, b"confirmed");
         left.close().await;
         right.close().await;
+    }
+
+    #[tokio::test]
+    async fn ping_echoes_token_and_pong_samples_rtt_only_for_matching_probe() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let mut peer_tx = SendKeys::new(&[3; 32], Instant::now());
+        let mut peer_rx = ReceiveKeys::new(&[4; 32]);
+        let conn = Connection::start(
+            a,
+            SendKeys::new(&[4; 32], Instant::now()),
+            ReceiveKeys::new(&[3; 32]),
+            [0; 32],
+        );
+
+        // Peer sends an 8-byte PING; client must echo the identical 8-byte token in PONG.
+        let token = 42_u64.to_be_bytes();
+        let pkt = peer_tx.encode(PING, &token).unwrap();
+        b.send(pkt.as_slice()).await.unwrap();
+        let mut buf = [0; MAX_PACKET];
+        let n = timeout(Duration::from_secs(1), b.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded = peer_rx.decode(&buf[..n], Instant::now()).unwrap();
+        assert_eq!(decoded.kind, PONG);
+        assert_eq!(decoded.body(), &token);
+
+        // Unsolicited / mismatched 8-byte PONG must not fabricate an RTT sample.
+        let bogus = peer_tx.encode(PONG, &99_u64.to_be_bytes()).unwrap();
+        b.send(bogus.as_slice()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(conn.rtt.borrow().is_none());
+
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn active_ping_probe_publishes_rtt_without_control_traffic() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let now = Instant::now();
+        let mut peer_tx = SendKeys::new(&[11; 32], now);
+        let mut peer_rx = ReceiveKeys::new(&[12; 32]);
+        let mut conn = Connection::start_at(
+            a,
+            SendKeys::new(&[12; 32], now),
+            ReceiveKeys::new(&[11; 32]),
+            [0; 32],
+            now - RTT_PROBE_INTERVAL,
+        );
+
+        // Maintenance immediately emits an 8-byte PING probe with zero control writes.
+        let mut buf = [0; MAX_PACKET];
+        let n = timeout(Duration::from_secs(1), b.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let probe = peer_rx.decode(&buf[..n], Instant::now()).unwrap();
+        assert_eq!(probe.kind, PING);
+        assert_eq!(probe.body().len(), 8);
+        let probe_token: [u8; 8] = probe.body().try_into().unwrap();
+        let wrong_token = (!u64::from_be_bytes(probe_token)).to_be_bytes();
+
+        // A mismatched PONG while a probe is in flight neither publishes RTT nor consumes the probe.
+        let mismatched = peer_tx.encode(PONG, &wrong_token).unwrap();
+        b.send(mismatched.as_slice()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(conn.rtt.borrow().is_none());
+
+        // Matching PONG completes the probe and publishes a fresh RTT sample.
+        let matching = peer_tx.encode(PONG, &probe_token).unwrap();
+        b.send(matching.as_slice()).await.unwrap();
+        timeout(Duration::from_secs(1), conn.rtt.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let sample = (*conn.rtt.borrow()).expect("matching PONG should publish RTT");
+        assert!(sample.latest < Duration::from_secs(1));
+        assert_eq!(sample.smoothed, sample.latest);
+        assert_eq!(sample.jitter, None);
+
+        conn.close().await;
     }
 }
