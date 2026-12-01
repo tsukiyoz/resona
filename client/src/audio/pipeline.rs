@@ -137,21 +137,7 @@ impl Route {
             && self.self_id == other.self_id
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Counters {
-    pub received: u64,
-    pub dropped: u64,
-    pub decoded: u64,
-    pub decode_errors: u64,
-    pub sent: u64,
-    pub send_errors: u64,
-    pub capture_drops: u64,
-    pub missing: u64,
-    pub late: u64,
-    pub plc_frames: u64,
-    pub underruns: u64,
-}
+pub use crate::model::Counters;
 
 struct Jitter {
     packets: HashMap<u16, session::VoicePacket>,

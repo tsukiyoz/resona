@@ -469,6 +469,7 @@ struct Pending {
 pub struct Handle {
     requests: mpsc::Sender<Request>,
     pub state: watch::Receiver<Snapshot>,
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
     pub(crate) rtt: watch::Receiver<Option<noise::Rtt>>,
     credential: Arc<Mutex<Zeroizing<String>>>,
     saved: Arc<Mutex<Option<credentials::Receipt>>>,

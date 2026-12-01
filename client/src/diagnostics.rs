@@ -254,7 +254,7 @@ mod tests {
         let recorder = Recorder::default();
         recorder.record_quality(&crate::model::NetworkQuality {
             session_id: "session-must-not-appear".into(),
-            audio: crate::audio::Counters {
+            audio: crate::model::Counters {
                 missing: 3,
                 late: 1,
                 plc_frames: 3,
