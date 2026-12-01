@@ -783,70 +783,17 @@ impl ResonaApp {
         let switching = self.workspace.session.switching_channel_id.clone();
         let users = self.workspace.users.clone();
         let transition_pending = self.closing || self.speaking_transition_pending();
-        let rows = ordered_channels(&self.workspace.channels)
-            .into_iter()
-            .map(|(channel, depth)| {
-                if channel.kind == "separator" {
-                    if channel.name.trim().is_empty() {
-                        return div().h(px(18.)).into_any_element();
-                    }
-                    if channel.repeat {
-                        let repeated = channel.name.chars().cycle().take(96).collect::<String>();
-                        return div()
-                            .h(px(28.))
-                            .px_3()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .text_size(rems(10. / 14.))
-                            .text_color(color(MUTED))
-                            .child(repeated)
-                            .into_any_element();
-                    }
-                    let label = channel.name;
-                    let text = || {
-                        div()
-                            .text_size(rems(10. / 14.))
-                            .text_color(color(MUTED))
-                            .child(label.clone())
-                    };
-                    let line = || div().flex_1().h(px(1.)).bg(color(LINE));
-                    return match channel.align.as_str() {
-                        "left" => div()
-                            .h(px(28.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(text())
-                            .child(line()),
-                        "right" => div()
-                            .h(px(28.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(line())
-                            .child(text()),
-                        _ => div()
-                            .h(px(28.))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(line())
-                            .child(text())
-                            .child(line()),
-                    }
-                    .into_any_element();
-                }
+        let rows = self
+            .workspace
+            .channels
+            .iter()
+            .cloned()
+            .map(|channel| {
                 let id = channel.id.clone();
                 let selected = id == current;
                 let inspecting =
                     self.detail_selection.as_ref() == Some(&DetailSelection::Channel(id.clone()));
                 let is_switching = id == switching;
-                let locked = channel.password_required;
-                let channel_image = self.icon_cache.get(&channel.icon_ref).cloned();
                 let menu_entity = view.clone();
                 let menu_session = self.workspace.session.id.clone();
                 let menu_id = channel.id.clone();
@@ -1138,7 +1085,7 @@ impl ResonaApp {
                             .relative()
                             .tab_index(0)
                             .h(px(34.))
-                            .pl(px(12. + depth as f32 * 14.))
+                            .pl(px(12.))
                             .pr_3()
                             .rounded(px(5.))
                             .cursor_pointer()
@@ -1201,16 +1148,13 @@ impl ResonaApp {
                                         return;
                                     }
                                     this.select_details(DetailSelection::Channel(id.clone()), cx);
-                                    if !locked && (event.is_keyboard() || event.click_count() >= 2)
-                                    {
+                                    if event.is_keyboard() || event.click_count() >= 2 {
                                         this.join_channel(&id, cx);
                                     }
                                     cx.notify();
                                 });
                             })
-                            .child(if let Some(image) = channel_image {
-                                img(image).size(rems(16. / 14.)).into_any_element()
-                            } else {
+                            .child(
                                 div()
                                     .w(rems(17. / 14.))
                                     .h(px(20.))
@@ -1226,9 +1170,8 @@ impl ResonaApp {
                                             .into_any_element()
                                     } else {
                                         div().child("#").into_any_element()
-                                    })
-                                    .into_any_element()
-                            })
+                                    }),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -1621,60 +1564,6 @@ fn channel_drop_before(
     .then_some(before)
 }
 
-fn ordered_channels(channels: &[crate::model::Channel]) -> Vec<(crate::model::Channel, usize)> {
-    let ids = channels
-        .iter()
-        .map(|channel| channel.id.clone())
-        .collect::<HashSet<_>>();
-    let mut groups: HashMap<String, Vec<crate::model::Channel>> = HashMap::new();
-    for channel in channels {
-        let parent = if ids.contains(&channel.parent_id) {
-            channel.parent_id.clone()
-        } else {
-            String::new()
-        };
-        groups.entry(parent).or_default().push(channel.clone());
-    }
-    fn siblings_in_order(mut siblings: Vec<crate::model::Channel>) -> Vec<crate::model::Channel> {
-        let mut result = Vec::with_capacity(siblings.len());
-        let mut predecessor = "0".to_string();
-        while let Some(index) = siblings.iter().position(|channel| {
-            channel.order.is_empty() && predecessor == "0" || channel.order == predecessor
-        }) {
-            let channel = siblings.remove(index);
-            predecessor = channel.id.clone();
-            result.push(channel);
-        }
-        result.extend(siblings);
-        result
-    }
-    fn visit(
-        parent: &str,
-        depth: usize,
-        groups: &mut HashMap<String, Vec<crate::model::Channel>>,
-        seen: &mut HashSet<String>,
-        output: &mut Vec<(crate::model::Channel, usize)>,
-    ) {
-        for channel in siblings_in_order(groups.remove(parent).unwrap_or_default()) {
-            if !seen.insert(channel.id.clone()) {
-                continue;
-            }
-            let id = channel.id.clone();
-            output.push((channel, depth));
-            visit(&id, depth + 1, groups, seen, output);
-        }
-    }
-    let mut output = Vec::with_capacity(channels.len());
-    let mut seen = HashSet::new();
-    visit("", 0, &mut groups, &mut seen, &mut output);
-    for channel in channels {
-        if seen.insert(channel.id.clone()) {
-            output.push((channel.clone(), 0));
-        }
-    }
-    output
-}
-
 #[cfg(test)]
 mod tests {
     use super::{Workspace, can_show_session_channels};
@@ -1891,13 +1780,6 @@ mod tests {
         assert_eq!(
             super::channel_drop_before(&reordered, "1", "4", true),
             Some("3".into())
-        );
-        assert_eq!(
-            super::ordered_channels(&reordered)
-                .iter()
-                .map(|(c, _)| c.id.as_str())
-                .collect::<Vec<_>>(),
-            ["1", "4", "3", "2"]
         );
     }
 

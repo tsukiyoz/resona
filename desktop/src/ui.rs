@@ -174,10 +174,6 @@ enum Pending {
     MicrophoneTest,
     MicrophoneSnapshot,
     PushToTalk,
-    Icon {
-        session: String,
-        reference: String,
-    },
 }
 
 impl Pending {
@@ -292,10 +288,6 @@ pub struct ResonaApp {
     microphone_revision: u64,
     capabilities: Capabilities,
     devices: Vec<AudioDevice>,
-    icon_cache: HashMap<String, Arc<Image>>,
-    icon_sizes: HashMap<String, usize>,
-    icon_requested: HashSet<String>,
-    icon_failures: HashMap<String, String>,
     detail_selection: Option<DetailSelection>,
     detail_value: Option<Value>,
     detail_error: String,
@@ -592,10 +584,6 @@ impl ResonaApp {
             microphone_revision: 0,
             capabilities: Capabilities::default(),
             devices: Vec::new(),
-            icon_cache: HashMap::new(),
-            icon_sizes: HashMap::new(),
-            icon_requested: HashSet::new(),
-            icon_failures: HashMap::new(),
             detail_selection: None,
             detail_value: None,
             detail_error: String::new(),
@@ -931,10 +919,6 @@ impl ResonaApp {
                 }
             }
             Pending::UserPlayback(target) => self.user_playback_failed(target, error),
-            Pending::Icon { reference, .. } => {
-                self.icon_requested.remove(&reference);
-                self.icon_failures.insert(reference, error);
-            }
             Pending::MicrophoneTest | Pending::MicrophoneSnapshot => {
                 self.microphone_test.busy = false;
                 self.microphone_test.error = error;
@@ -1383,13 +1367,6 @@ impl ResonaApp {
                             Err(error) => self.error = format!("无法读取麦克风测试状态：{error}"),
                         }
                     }
-                    (Some(Pending::Icon { session, reference }), Err(error)) => {
-                        if session == self.workspace.session.id {
-                            self.request_failed(Pending::Icon { session, reference }, error);
-                        }
-                        let workspace = self.workspace.clone();
-                        self.update_icon_cache(&workspace);
-                    }
                     (Some(Pending::MicrophoneTest | Pending::MicrophoneSnapshot), Err(error)) => {
                         self.microphone_test.busy = false;
                         self.microphone_test.error = error;
@@ -1673,10 +1650,6 @@ impl ResonaApp {
             self.queued_voice = None;
             self.voice_target = None;
             self.voice = VoiceState::default();
-            self.icon_requested.clear();
-            self.icon_failures.clear();
-            self.icon_cache.clear();
-            self.icon_sizes.clear();
             self.set_push_to_talk(false, cx);
         }
         if !workspace.connected() {
@@ -1702,7 +1675,6 @@ impl ResonaApp {
                 workspace.session.server_id.clone()
             };
         }
-        self.update_icon_cache(&workspace);
         self.process_notifications(&workspace.session, &workspace.notifications);
         self.reconcile_submitted_drafts(&workspace, window, cx);
         if let Some(Modal::Password { server_id }) = &self.modal
@@ -1871,50 +1843,6 @@ impl ResonaApp {
                     .accepts(&self.workspace, self.microphone_revision)
             })
             .map(|request| &request.action)
-    }
-
-    fn update_icon_cache(&mut self, workspace: &Workspace) {
-        let live = workspace
-            .channels
-            .iter()
-            .map(|c| c.icon_ref.clone())
-            .collect::<HashSet<_>>();
-        self.icon_cache
-            .retain(|reference, _| live.contains(reference));
-        self.icon_sizes
-            .retain(|reference, _| self.icon_cache.contains_key(reference));
-        self.icon_requested
-            .retain(|reference| live.contains(reference));
-        self.icon_failures
-            .retain(|reference, _| live.contains(reference));
-        let mut pending = self
-            .pending_actions()
-            .filter(|p| matches!(p, Pending::Icon { .. }))
-            .count();
-        for reference in workspace
-            .channels
-            .iter()
-            .map(|c| &c.icon_ref)
-            .filter(|r| !r.is_empty())
-        {
-            if pending >= 2 || self.icon_requested.len() + self.icon_failures.len() >= 128 {
-                break;
-            }
-            if self.icon_requested.contains(reference) || self.icon_failures.contains_key(reference)
-            {
-                continue;
-            }
-            self.icon_requested.insert(reference.clone());
-            let session = workspace.session.id.clone();
-            self.request(
-                Command::GetIconResource,
-                Pending::Icon {
-                    session,
-                    reference: reference.clone(),
-                },
-            );
-            pending += 1;
-        }
     }
 
     fn push_poke_notice(&mut self, text: String) {
@@ -2392,7 +2320,7 @@ fn visible_text_channel<'a>(
     workspace
         .channels
         .iter()
-        .find(|channel| channel.id == workspace.session.channel_id && channel.kind != "separator")
+        .find(|channel| channel.id == workspace.session.channel_id)
 }
 
 fn resource_needs_full_list(
@@ -2799,9 +2727,6 @@ mod tests {
         workspace.session.channel_id.clear();
         assert!(visible_text_channel(&workspace, "a").is_none());
         workspace.session.channel_id = "room".into();
-        workspace.channels[0].kind = "separator".into();
-        assert!(visible_text_channel(&workspace, "a").is_none());
-        workspace.channels[0].kind.clear();
         workspace.session.mode = "preview".into();
         assert!(visible_text_channel(&workspace, "__preview__").is_some());
     }

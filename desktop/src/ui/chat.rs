@@ -131,9 +131,7 @@ impl ResonaApp {
             .or_else(|| {
                 workspace.messages.iter().find(|message| {
                     !submitted.before_ids.contains(&message.id)
-                        && (workspace.session.mode == "preview"
-                            || message.author_id == workspace.session.self_id
-                            || message.author_id == workspace.session.identity_uid)
+                        && (workspace.session.mode == "preview" || message.is_self)
                         && message.channel_id == workspace.session.channel_id
                         && message.text == submitted.text
                 })
@@ -214,8 +212,7 @@ impl ResonaApp {
         if self.workspace.connected()
             && let Some(message) = self.workspace.messages.iter().find(|message| {
                 message.status == "unconfirmed"
-                    && (message.author_id == self.workspace.session.self_id
-                        || message.author_id == self.workspace.session.identity_uid)
+                    && message.is_self
                     && message.channel_id == self.workspace.session.channel_id
                     && message.text == text
             })
@@ -815,16 +812,9 @@ impl ResonaApp {
                                                     .flex()
                                                     .items_start()
                                                     .text_xs()
-                                                    .text_color(color(
-                                                        if message.author_id
-                                                            == this.workspace.session.self_id
-                                                            || message.author_id == this.workspace.session.identity_uid
-                                                        {
-                                                            MINT
-                                                        } else {
-                                                            ICE
-                                                        },
-                                                    ))
+                                                    .text_color(color(message_author_color(
+                                                        message,
+                                                    )))
                                                     .child(
                                                         div()
                                                             .min_w_0()
@@ -1050,9 +1040,14 @@ fn same_chat_row(a: &crate::model::Message, b: &crate::model::Message) -> bool {
     a.id == b.id
         && a.text == b.text
         && a.author == b.author
+        && a.is_self == b.is_self
         && a.created_at == b.created_at
         && a.status == b.status
         && a.error == b.error
+}
+
+pub(super) fn message_author_color(message: &crate::model::Message) -> crate::theme::Color {
+    if message.is_self { MINT } else { ICE }
 }
 
 pub(super) fn chat_retry_is_current(
@@ -1104,4 +1099,33 @@ pub(super) fn draft_key(workspace: &Workspace) -> String {
 
 pub(super) fn composer_height(requested: f32, viewport_height: f32) -> f32 {
     requested.clamp(160., (viewport_height * 0.55).clamp(160., 480.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Message;
+
+    #[test]
+    fn author_color_uses_server_self_flag_instead_of_reused_member_id() {
+        let reused_slot_peer_history = Message {
+            id: "chat-1".into(),
+            author_id: "1".into(),
+            is_self: false,
+            text: "from earlier holder of slot 1".into(),
+            ..Default::default()
+        };
+        let own_earlier_session_history = Message {
+            id: "chat-2".into(),
+            author_id: "42".into(),
+            is_self: true,
+            text: "from my previous connection".into(),
+            ..Default::default()
+        };
+        assert_eq!(message_author_color(&reused_slot_peer_history), ICE);
+        assert_eq!(message_author_color(&own_earlier_session_history), MINT);
+        let mut flipped = reused_slot_peer_history.clone();
+        flipped.is_self = true;
+        assert!(!same_chat_row(&reused_slot_peer_history, &flipped));
+    }
 }

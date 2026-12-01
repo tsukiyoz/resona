@@ -123,12 +123,22 @@ func (s *Server) accountCommand(p *peer, f w.Frame) bool {
 		if err == nil {
 			s.mu.Lock()
 			logger := p.identityLoggerLocked()
+			if p.epoch == ^uint32(0) {
+				p.removed, p.member.Muted, p.member.Deafened = true, true, true
+				s.broadcastLocked(nil)
+				s.mu.Unlock()
+				_ = p.conn.CloseWithError(w.AccountRevoked, "session epoch exhausted")
+				return false
+			}
 			p.account = accounts.Proof{}
 			p.accountExpires = time.Time{}
 			p.temporaryChannel = 0
 			p.member.Muted = true
 			p.epoch++
 			p.member.Epoch = p.epoch
+			if s.slotEpochs != nil {
+				s.slotEpochs[p.member.ID] = max(s.slotEpochs[p.member.ID], p.epoch)
+			}
 			s.restartChatLocked(p)
 			s.enforceChannelAccessLocked(s.config.Store.snapshot())
 			s.broadcastLocked(nil)
@@ -182,6 +192,13 @@ func (s *Server) accountCommand(p *peer, f w.Frame) bool {
 			replaced = append(replaced, other)
 		}
 	}
+	if p.epoch == ^uint32(0) {
+		p.removed, p.member.Muted, p.member.Deafened = true, true, true
+		s.broadcastLocked(nil)
+		s.mu.Unlock()
+		_ = p.conn.CloseWithError(w.AccountRevoked, "session epoch exhausted")
+		return false
+	}
 	p.account = proof
 	if previous.UID != proof.UID {
 		p.temporaryChannel = 0
@@ -190,6 +207,9 @@ func (s *Server) accountCommand(p *peer, f w.Frame) bool {
 	p.member.Nickname = proof.Nickname
 	p.epoch++
 	p.member.Epoch = p.epoch
+	if s.slotEpochs != nil {
+		s.slotEpochs[p.member.ID] = max(s.slotEpochs[p.member.ID], p.epoch)
+	}
 	s.restartChatLocked(p)
 	s.enforceChannelAccessLocked(s.config.Store.snapshot())
 	s.broadcastLocked(nil)

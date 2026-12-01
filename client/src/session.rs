@@ -1303,4 +1303,86 @@ mod moderation_tests {
         }
         assert!(Error::Transport(noise::Error::RemoteClosed(0)).retryable());
     }
+
+    #[test]
+    fn reused_member_id_in_same_channel_drops_late_voice_from_previous_epoch() {
+        let (_, requests) = mpsc::channel(1);
+        let (voice_out, mut voice_rx) = mpsc::channel(4);
+        let state = pb::State {
+            self_: 1,
+            epoch: 1,
+            default_channel: 1,
+            channels: vec![pb::Channel {
+                id: 1,
+                name: "Lobby".into(),
+                ..Default::default()
+            }],
+            members: vec![
+                pb::Member {
+                    id: 1,
+                    channel: 1,
+                    epoch: 1,
+                    instance: "listener".into(),
+                    ..Default::default()
+                },
+                pb::Member {
+                    id: 65535,
+                    channel: 1,
+                    epoch: 3,
+                    instance: "new-holder".into(),
+                    muted: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            events: Arc::new(VecDeque::new()),
+            state: Arc::new(state),
+            messages: Arc::new(VecDeque::new()),
+            chat_status: pb::ChatStatus::default(),
+            history_limited: false,
+            closed: None,
+            credential_error: String::new(),
+        };
+        let (state_tx, _) = watch::channel(snapshot.clone());
+        let driver = Driver {
+            snapshot,
+            state_tx,
+            requests,
+            voice_out,
+            pending: None,
+            writer: None,
+            next: 0,
+            credential: Arc::new(Mutex::new(Zeroizing::new(String::new()))),
+            saved: Arc::new(Mutex::new(None)),
+            account: None,
+            credential_write: None,
+        };
+        let encode_relayed_voice = |sender: u16, sender_epoch: u32, payload: &[u8]| {
+            let mut pkt = Vec::with_capacity(13 + payload.len());
+            pkt.push(u8::from(payload.is_empty()));
+            pkt.extend_from_slice(&1_u32.to_be_bytes());
+            pkt.extend_from_slice(&7_u16.to_be_bytes());
+            pkt.extend_from_slice(&sender.to_be_bytes());
+            pkt.extend_from_slice(&sender_epoch.to_be_bytes());
+            pkt.extend_from_slice(payload);
+            pkt
+        };
+
+        // Delayed UDP voice packet from the previous holder of member ID 65535
+        // (`sender_epoch == 2`) arrives after `State` installed `new-holder` (`epoch == 3`).
+        driver.voice(encode_relayed_voice(65535, 2, b"stale-opus"));
+        assert!(voice_rx.try_recv().is_err());
+
+        // Current holder's voice (`sender_epoch == 3`) is accepted and stamped with `new-holder`.
+        driver.voice(encode_relayed_voice(65535, 3, b"fresh-opus"));
+        let delivered = voice_rx
+            .try_recv()
+            .expect("current epoch voice should pass");
+        assert_eq!(delivered.sender, 65535);
+        assert_eq!(delivered.sender_epoch, 3);
+        assert_eq!(delivered.instance, "new-holder");
+        assert_eq!(delivered.data, b"fresh-opus");
+    }
 }
