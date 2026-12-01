@@ -744,18 +744,32 @@ impl ResonaApp {
                                         ),
                                 )
                             })
-                            .when(self.workspace.messages.is_empty()
-                                && !matches!(self.workspace.session.chat_state.as_str(), "loading" | "failed"), |list| {
-                                list.child(
-                                    div()
-                                        .py_2()
-                                        .text_xs()
-                                        .text_color(color(MUTED))
-                                        .child("暂无频道消息"),
-                                )
-                            })
                             .child(
-                                div().flex_1().min_h_0().relative().child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .relative()
+                                    .when(
+                                        self.workspace.messages.is_empty()
+                                            && !matches!(
+                                                self.workspace.session.chat_state.as_str(),
+                                                "loading" | "failed"
+                                            ),
+                                        |body| {
+                                            body.child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .text_color(color(MUTED))
+                                                    .child("暂无频道消息"),
+                                            )
+                                        },
+                                    )
+                                    .child(
                                 gpui_kit::list(self.chat.scroll.clone(), move |index, _, cx| {
                                         let this = items.read(cx);
                                         let Some(message) = this.workspace.messages.get(index) else { return div().into_any_element(); };

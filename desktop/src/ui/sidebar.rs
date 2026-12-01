@@ -753,15 +753,26 @@ impl ResonaApp {
             sidebar = sidebar.child(self.render_server_entry(page, view));
         }
         if showing_session && page == ServerPage::Channels {
-            sidebar = sidebar.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex_shrink_0()
-                    .text_size(rems(10. / 14.))
-                    .text_color(color(self.status_color()))
-                    .child(self.status_detail()),
-            );
+            let status = presentation::session_status(&self.workspace);
+            let show_detail = !status.detail.is_empty()
+                && !(self.workspace.connected()
+                    && self.workspace.session.error.is_empty()
+                    && self.workspace.session.credential_error.is_empty()
+                    && !matches!(
+                        self.workspace.session.member_sync_state.as_str(),
+                        "limited" | "pending"
+                    ));
+            if show_detail {
+                sidebar = sidebar.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex_shrink_0()
+                        .text_size(rems(10. / 14.))
+                        .text_color(color(status.tone))
+                        .child(status.detail),
+                );
+            }
         }
         sidebar.into_any_element()
     }
@@ -1443,14 +1454,6 @@ impl ResonaApp {
             )
             .overflow_y_scrollbar()
             .into_any_element()
-    }
-
-    fn status_color(&self) -> Color {
-        presentation::session_status(&self.workspace).tone
-    }
-
-    fn status_detail(&self) -> String {
-        presentation::session_status(&self.workspace).detail
     }
 
     fn render_server_entry(&self, page: ServerPage, view: &Entity<Self>) -> AnyElement {

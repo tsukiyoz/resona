@@ -384,7 +384,10 @@ impl ResonaApp {
                 .find(|u| &u.id == id)
                 .map(|u| u.nickname.clone()),
         }
-        .unwrap_or_else(|| "对象已离开".into());
+        .unwrap_or_else(|| match selection {
+            DetailSelection::Channel(_) => "该频道已不存在".into(),
+            DetailSelection::User(_) => "该成员已离开".into(),
+        });
         let entity = view.clone();
         let mut section = div()
             .py_3()

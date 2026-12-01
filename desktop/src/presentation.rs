@@ -47,7 +47,7 @@ fn network_quality_does_not_treat_missing_data_or_local_underruns_as_latency() {
     quality.audio.underruns = 9;
     assert_eq!(network_level(Some(&quality)), NetworkLevel::Unknown);
     let text = network_tooltip(Some(&quality));
-    assert!(text.contains("暂无近期样本") && text.contains("播放缓冲断粮 9 次"));
+    assert!(text.contains("暂无近期样本") && text.contains("播放缓冲不足 9 次"));
     assert!(!text.contains("0 ms"));
     let ms = Duration::from_millis;
     assert_eq!(latency_level(ms(80), None), NetworkLevel::Good);
@@ -66,10 +66,10 @@ pub(crate) fn network_tooltip(quality: Option<&NetworkQuality>) -> String {
         }
     };
     let latency = quality.and_then(|q| q.rtt).map_or_else(
-        || "往返延迟：暂无近期样本".to_owned(),
+        || "RTT：暂无近期样本".to_owned(),
         |rtt| {
             format!(
-                "往返 {} · 平滑 {} · 波动 {}",
+                "RTT {} · 平均 {} · 抖动 {}",
                 ms(rtt.latest),
                 ms(rtt.smoothed),
                 rtt.jitter.map_or_else(|| "待采样".into(), ms)
@@ -81,7 +81,7 @@ pub(crate) fn network_tooltip(quality: Option<&NetworkQuality>) -> String {
         |q| {
             let c = &q.audio;
             format!(
-                "{latency}\n本次连接 · 接收缺帧 {} · 迟到 {} · 补帧 {}\n播放缓冲断粮 {} 次",
+                "{latency}\n本次连接 · 接收缺包 {} · 迟到 {} · PLC {}\n播放缓冲不足 {} 次",
                 c.missing, c.late, c.plc_frames, c.underruns
             )
         },

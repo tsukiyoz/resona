@@ -89,7 +89,7 @@ impl ResonaApp {
         match reply.into_voice() {
             Ok(voice) => self.apply_voice_snapshot(voice),
             Err(error) => {
-                self.error = format!("核心语音状态格式无效：{error}");
+                self.error = format!("语音状态同步异常：{error}");
                 true
             }
         }

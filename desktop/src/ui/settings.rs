@@ -650,7 +650,7 @@ impl ResonaApp {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(div().text_xs().text_color(color(MUTED)).child("发言激活"))
+                        .child(div().text_xs().text_color(color(MUTED)).child("发言方式"))
                         .child(div().flex().flex_wrap().gap_2().children(mode_buttons)),
                 )
                 .when(self.editing_preferences().activation_mode == "ptt", |s| {
