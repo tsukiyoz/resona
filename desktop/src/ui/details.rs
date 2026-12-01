@@ -464,24 +464,6 @@ impl ResonaApp {
                 && value.get("memberSyncState").and_then(Value::as_str) != Some("ready")
             {
                 "同步中".into()
-            } else if *key == "maxClients"
-                && value.get("maxClientsUnlimited").and_then(Value::as_bool) == Some(true)
-            {
-                "无限制".into()
-            } else if *key == "maxFamilyClients"
-                && value
-                    .get("maxFamilyClientsInherited")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            {
-                "继承上级".into()
-            } else if *key == "maxFamilyClients"
-                && value
-                    .get("maxFamilyClientsUnlimited")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-            {
-                "无限制".into()
             } else {
                 detail_text(value.get(*key), key, &self.workspace)
             };
@@ -504,10 +486,6 @@ impl ResonaApp {
         {
             let id = id.clone();
             let entity = view.clone();
-            let locked = value
-                .get("passwordRequired")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             let restricted = self
                 .workspace
                 .channels
@@ -521,7 +499,7 @@ impl ResonaApp {
                 Button::new("join-detail-channel")
                     .label("加入频道")
                     .icon(IconName::ArrowRight)
-                    .disabled(locked || restricted || self.speaking_transition_pending())
+                    .disabled(restricted || self.speaking_transition_pending())
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |this, cx| {
                             this.join_channel(&id, cx);
@@ -735,11 +713,7 @@ pub(super) fn detail_selection_change(
             }
         }
         DetailSelection::Channel(id) => {
-            let Some(channel) = next
-                .channels
-                .iter()
-                .find(|channel| &channel.id == id && channel.kind != "separator")
-            else {
+            let Some(channel) = next.channels.iter().find(|channel| &channel.id == id) else {
                 return DetailChange::Clear;
             };
             let Some(old) = previous.channels.iter().find(|channel| &channel.id == id) else {
@@ -749,9 +723,6 @@ pub(super) fn detail_selection_change(
                 || old.description != channel.description
                 || old.bitrate != channel.bitrate
                 || old.admin_only != channel.admin_only
-                || old.parent_id != channel.parent_id
-                || old.password_required != channel.password_required
-                || old.kind != channel.kind
             {
                 DetailChange::Refresh
             } else {

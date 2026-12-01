@@ -57,18 +57,6 @@ pub struct Channel {
     pub name: String,
     pub description: String,
     pub members: usize,
-    #[serde(rename = "parentID")]
-    pub parent_id: String,
-    pub order: String,
-    pub password_required: bool,
-    pub kind: String,
-    pub align: String,
-    pub repeat: bool,
-    #[serde(rename = "iconID")]
-    pub icon_id: String,
-    pub icon_ref: String,
-    #[serde(rename = "iconDataURL")]
-    pub icon_data_url: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -108,6 +96,8 @@ pub struct Message {
     pub created_at: String,
     #[serde(rename = "authorID")]
     pub author_id: String,
+    #[serde(rename = "self")]
+    pub is_self: bool,
     pub status: String,
     pub error: String,
 }

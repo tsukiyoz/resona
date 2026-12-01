@@ -137,6 +137,8 @@ test-deploy:
 	go test ./deploy
 
 test-client: build-opus
+	$(RUST_BUILD_ENV) cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+	$(RUST_BUILD_ENV) cargo clippy --locked --manifest-path client/Cargo.toml --features audio --all-targets -- -D warnings
 	$(RUST_BUILD_ENV) cargo test --locked --manifest-path client/Cargo.toml --features audio
 
 test: test-build test-deploy test-client test-listening-bot

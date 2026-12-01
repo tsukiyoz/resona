@@ -356,13 +356,13 @@ impl Pipeline {
         out: &mut [u8; 1024],
     ) -> Result<(Option<usize>, i32)> {
         self.pre.process(pcm, Some(reference))?;
-        let level = level_db(pcm);
         let gain = self.config.input_gain as f32 / 100.0;
         for sample in pcm.iter_mut() {
             *sample = (*sample * gain).clamp(-1.0, 1.0);
         }
+        let level = level_db(pcm);
         if monitor {
-            return Ok((None, level_db(pcm)));
+            return Ok((None, level));
         }
         if !self.config.enabled || self.config.muted {
             return Ok((None, level));
@@ -1103,5 +1103,55 @@ mod tests {
             .0
             .is_none()
         );
+
+        // Boosted input_gain must apply before VAD threshold and match monitor metering.
+        // 0.04 amplitude is ~-28 dB; with 200% gain (0.08 -> ~-22 dB) it crosses -24 dB.
+        let mut boosted = Config {
+            enabled: true,
+            muted: false,
+            input_gain: 200,
+            activation_mode: "vad".into(),
+            vad_threshold_db: -24,
+            ..Default::default()
+        };
+        p.configure(boosted.clone()).unwrap();
+        let (_, monitor_db) = p
+            .capture(
+                &mut [0.04; FRAME],
+                &[0.0; FRAME],
+                false,
+                true,
+                now + Duration::from_secs(1),
+                &mut out,
+            )
+            .unwrap();
+        let (encoded, live_db) = p
+            .capture(
+                &mut [0.04; FRAME],
+                &[0.0; FRAME],
+                false,
+                false,
+                now + Duration::from_secs(1),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(monitor_db, live_db);
+        assert!(monitor_db >= -24);
+        assert!(encoded.is_some());
+
+        boosted.input_gain = 100;
+        p.configure(boosted).unwrap();
+        let (unboosted, unboosted_db) = p
+            .capture(
+                &mut [0.04; FRAME],
+                &[0.0; FRAME],
+                false,
+                false,
+                now + Duration::from_secs(2),
+                &mut out,
+            )
+            .unwrap();
+        assert!(unboosted_db < -24);
+        assert!(unboosted.is_none());
     }
 }

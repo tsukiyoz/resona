@@ -1131,7 +1131,6 @@ impl App {
                     .map(Reply::Channel)
                     .ok_or_else(|| "频道不存在".into())
             }
-            GetIconResource => Err("原生服务器不提供图标资源".into()),
             PlayNotification { kind, volume } => {
                 if !self.audio.state.borrow().config.deafened {
                     self.sounds.play(&kind, i32::from(volume.min(100)))?;

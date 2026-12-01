@@ -77,8 +77,8 @@ merely because it decrypts.
 | Voice | 4 | existing 7-byte uplink / 13-byte downlink header + Opus |
 | Control chunk | 5 | chunk sequence:u32, 1-1000 bytes of control stream |
 | Control ACK | 6 | chunk sequence:u32 |
-| Ping | 7 | empty |
-| Pong | 8 | empty |
+| Ping | 7 | empty or probe token:u64 |
+| Pong | 8 | echoed Ping body (empty or probe token:u64) |
 | Close | 9 | application error code:u64 |
 | Key update | 10 | sending key generation:u64 |
 | Key confirmation | 11 | acknowledged peer key generation:u64 |
@@ -100,8 +100,10 @@ stream writes cannot be safely retried as new commands.
 
 Voice receive queue has four packets; overflow drops arrivals. Socket writes
 and shared server-writer acquisition are bounded to 250 ms each. Authenticated
-traffic refreshes idle time. A 5-second maintenance check sends keepalive after
-10 seconds without sending, and expires peers after 30 seconds without receiving.
+traffic refreshes idle time. A 5-second maintenance check sends an 8-byte probe
+Ping after 10 seconds without sending or when the latest RTT sample is at least
+10 seconds old, and expires peers after 30 seconds without receiving. Empty Ping
+and Pong remain accepted for compatibility with earlier RN07 builds.
 The connection has no fixed 24-hour expiry. Directional keys update in the
 background at 12 hours or 2^23 sent packets using the library's Noise Rekey.
 Voice and control continue on the same session while confirmation is pending.

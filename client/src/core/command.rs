@@ -127,7 +127,6 @@ pub enum Command {
         session: String,
         channel: String,
     },
-    GetIconResource,
     PlayNotification {
         kind: String,
         volume: u8,

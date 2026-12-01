@@ -37,18 +37,10 @@
     },
     "channels": [
       {
-        "kind": "channel",
-        "align": "left",
-        "repeat": false,
-        "iconID": "1001",
-        "iconRef": "icon-ref-1",
         "id": "channel-1",
         "name": "Voice",
         "description": "Contract channel",
         "members": 1,
-        "parentID": "parent-1",
-        "order": "0",
-        "passwordRequired": false,
         "isDefault": false
       }
     ],
@@ -66,6 +58,7 @@
     "messages": [
       {
         "authorID": "user-1",
+        "self": true,
         "status": "sending",
         "error": "",
         "id": "message-1",

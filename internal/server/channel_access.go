@@ -31,6 +31,9 @@ func (s *Server) movePeerLocked(p *peer, channel uint16, temporary bool) bool {
 	}
 	p.epoch++
 	p.member.Epoch, p.member.Channel = p.epoch, channel
+	if s.slotEpochs != nil {
+		s.slotEpochs[p.member.ID] = max(s.slotEpochs[p.member.ID], p.epoch)
+	}
 	s.restartChatLocked(p)
 	return true
 }

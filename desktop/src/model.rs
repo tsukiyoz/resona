@@ -24,15 +24,14 @@ mod tests {
         assert_eq!(workspace.session.server_id, "server-1");
         assert_eq!(workspace.session.identity_uid, "identity-1");
         assert_eq!(workspace.session.self_id, "user-1");
-        assert_eq!(workspace.channels[0].parent_id, "parent-1");
-        assert_eq!(workspace.channels[0].icon_id, "1001");
-        assert!(!workspace.channels[0].icon_ref.is_empty());
-        assert!(workspace.channels[0].icon_data_url.is_empty());
+        assert_eq!(workspace.channels[0].id, "channel-1");
+        assert_eq!(workspace.channels[0].name, "Voice");
         assert_eq!(workspace.users[0].channel_id, "channel-1");
         assert_eq!(workspace.users[0].instance, "member-1");
         assert_eq!(workspace.users[0].playback_volume, 130);
         assert!(workspace.users[0].playback_muted);
         assert_eq!(workspace.messages[0].author_id, "user-1");
+        assert!(workspace.messages[0].is_self);
         assert_eq!(workspace.messages[0].channel_id, "channel-1");
         assert_eq!(workspace.notifications[0].channel_id, "channel-1");
         assert_eq!(contract.voice.input_device_id, "input-1");

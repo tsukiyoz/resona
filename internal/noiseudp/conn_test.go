@@ -258,3 +258,38 @@ func TestCookieAndCancelledHandshake(t *testing.T) {
 		t.Fatalf("wrong server key should fail without retry/fallback: %v", e)
 	}
 }
+
+func TestPingEchoesEmptyAndEightByteTokensOnly(t *testing.T) {
+	a, b, outA, outB := pair(t)
+	if err := a.send(ping, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.receive(takePacket(t, outA))
+	reply := takePacket(t, outB)
+	if reply[0]&^keyPhase != pong {
+		t.Fatalf("expected pong, got %d", reply[0]&^keyPhase)
+	}
+	body, _, _, ok := a.decryptPacket(reply, time.Now())
+	if !ok || len(body) != 0 {
+		t.Fatalf("expected empty pong, got ok=%v len=%d", ok, len(body))
+	}
+
+	token := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	if err := a.send(ping, token); err != nil {
+		t.Fatal(err)
+	}
+	b.receive(takePacket(t, outA))
+	reply = takePacket(t, outB)
+	body, _, _, ok = a.decryptPacket(reply, time.Now())
+	if !ok || !bytes.Equal(body, token) {
+		t.Fatalf("expected matching 8-byte pong token, got ok=%v body=%x", ok, body)
+	}
+
+	if err := a.send(ping, []byte{1, 2, 3, 4}); err != nil {
+		t.Fatal(err)
+	}
+	b.receive(takePacket(t, outA))
+	if len(outB) != 0 {
+		t.Fatal("invalid-length ping must not elicit pong")
+	}
+}

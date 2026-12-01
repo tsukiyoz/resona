@@ -50,6 +50,7 @@ type Server struct {
 	config            Config
 	mu                sync.Mutex
 	peers             map[uint16]*peer
+	slotEpochs        map[uint16]uint32
 	next              uint32
 	wg                sync.WaitGroup
 	adminObservers    map[chan struct{}]struct{}
@@ -210,6 +211,30 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
+func (s *Server) allocateMemberIDLocked() (uint16, uint32, bool) {
+	for range 65535 {
+		if s.next >= 65535 {
+			s.next = 0
+		}
+		s.next++
+		id := uint16(s.next)
+		if _, busy := s.peers[id]; busy {
+			continue
+		}
+		prev := s.slotEpochs[id]
+		if prev == ^uint32(0) {
+			continue
+		}
+		if s.slotEpochs == nil {
+			s.slotEpochs = map[uint16]uint32{}
+		}
+		epoch := prev + 1
+		s.slotEpochs[id] = epoch
+		return id, epoch, true
+	}
+	return 0, 0, false
+}
+
 func (s *Server) servePeer(ctx context.Context, c w.Connection) {
 	stop := context.AfterFunc(ctx, func() { _ = c.CloseWithError(0, "server stopping") })
 	defer stop()
@@ -245,7 +270,7 @@ func (s *Server) servePeer(ctx context.Context, c w.Connection) {
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
-	p := &peer{conn: c, stream: stream, epoch: 1, out: make(chan []byte, 16), voiceOut: w.NewVoiceRing(s.config.VoiceQueueSlots), done: make(chan struct{}), chatWake: make(chan struct{}, 1), chatOut: make(chan []byte, 4)}
+	p := &peer{conn: c, stream: stream, out: make(chan []byte, 16), voiceOut: w.NewVoiceRing(s.config.VoiceQueueSlots), done: make(chan struct{}), chatWake: make(chan struct{}, 1), chatOut: make(chan []byte, 4)}
 	p.identity = nativeidentity.UID(hello.PublicKey)
 	p.receivePokes = hello.ReceivePokes
 	// Bootstrap only the current channel; the client explicitly lists what its UI needs.
@@ -257,7 +282,9 @@ func (s *Server) servePeer(ctx context.Context, c w.Connection) {
 		_ = c.CloseWithError(w.AuthenticationFailed, "server password changed")
 		return
 	}
-	// IDs are never reused during this server lifetime, including after disconnect.
+	// Member IDs advance monotonically and wrap around 65535 while skipping online
+	// peers; per-slot monotonic epochs and random Instances isolate reused IDs
+	// across sessions and delayed voice datagrams.
 	limit := s.config.MaxClients
 	if settings := s.config.Store.snapshot().Settings; settings != nil {
 		limit = settings.MaxClients
@@ -275,12 +302,14 @@ func (s *Server) servePeer(ctx context.Context, c w.Connection) {
 		_ = c.CloseWithError(w.MemberBanned, "membership revoked")
 		return
 	}
-	if s.next >= 65535 {
+	memberID, epoch, ok := s.allocateMemberIDLocked()
+	if !ok {
 		s.mu.Unlock()
+		_ = c.CloseWithError(5, "server full")
 		return
 	}
-	s.next++
-	p.member = w.Member{ID: uint16(s.next), Channel: s.defaultChannel, Nickname: hello.Nickname, Instance: rand.Text(), Muted: true, Epoch: 1}
+	p.epoch = epoch
+	p.member = w.Member{ID: memberID, Channel: s.defaultChannel, Nickname: hello.Nickname, Instance: rand.Text(), Muted: true, Epoch: epoch}
 	p.logger = connectionLogger(c, p.member)
 	s.peers[p.member.ID] = p
 	s.sendStateLocked(p, w.WelcomeKind, true)
@@ -303,6 +332,10 @@ func (s *Server) servePeer(ctx context.Context, c w.Connection) {
 		workers.Wait()
 		s.mu.Lock()
 		logger := p.identityLoggerLocked()
+		if s.slotEpochs == nil {
+			s.slotEpochs = map[uint16]uint32{}
+		}
+		s.slotEpochs[p.member.ID] = max(s.slotEpochs[p.member.ID], p.epoch)
 		delete(s.peers, p.member.ID)
 		s.broadcastLocked(nil)
 		s.mu.Unlock()

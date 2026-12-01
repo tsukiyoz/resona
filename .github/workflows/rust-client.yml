@@ -55,7 +55,9 @@ jobs:
           echo "PKG_CONFIG_PATH=$PWD/build/native/opus-install/lib/pkgconfig" >> "$GITHUB_ENV"
           echo 'OPUS_STATIC=1' >> "$GITHUB_ENV"
       - name: Lint complete Rust audio core
-        run: cargo clippy --locked --manifest-path client/Cargo.toml --features audio --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --manifest-path client/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path client/Cargo.toml --features audio --all-targets -- -D warnings
       - name: Test Rust and real Go loopback peers
         run: cargo test --locked --manifest-path client/Cargo.toml --features audio
       - name: Test Rust listening sources against isolated Go server

@@ -98,6 +98,7 @@ impl Projection {
                     channel_id: self.workspace.session.channel_id.clone(),
                     author: "Resona".into(),
                     author_id: "preview-self".into(),
+                    is_self: true,
                     text: text.into(),
                     created_at: now(),
                     status: "sent".into(),
@@ -262,8 +263,6 @@ impl Projection {
                 admin_only: c.admin_only,
                 is_default: c.id == state.default_channel,
                 members: state.members.iter().filter(|m| m.channel == c.id).count(),
-                kind: "channel".into(),
-                ..Default::default()
             })
             .collect();
         self.workspace.users = state
@@ -312,6 +311,7 @@ impl Projection {
                     channel_id: m.channel.to_string(),
                     author: m.nickname.clone(),
                     author_id: m.sender.to_string(),
+                    is_self: m.self_,
                     text: m.text.clone(),
                     created_at: timestamp(m.timestamp),
                     status: if m.self_ { "sent" } else { "received" }.into(),
@@ -391,6 +391,7 @@ impl Projection {
             channel_id: channel.into(),
             author: current.nickname.clone(),
             author_id: current.self_id.clone(),
+            is_self: true,
             text,
             created_at: now(),
             status: "sending".into(),
@@ -727,5 +728,45 @@ mod tests {
         Arc::make_mut(&mut s.events).clear();
         p.apply(&next, Some(&s));
         assert!(p.workspace.notifications.is_empty());
+    }
+
+    #[test]
+    fn chat_self_flag_follows_server_author_identity_across_reused_member_ids() {
+        let (mut p, life, mut s) = fixture();
+        // Current session holds member ID 1 (`self_ == 1`), but sequence 1 was sent
+        // earlier by a different author who previously held member ID 1, while
+        // sequence 2 was sent by us under an older member ID 99 before reconnecting.
+        Arc::make_mut(&mut s.messages).extend([
+            pb::Message {
+                channel: 1,
+                sender: 1,
+                sequence: 1,
+                nickname: "former-slot-holder".into(),
+                text: "not mine".into(),
+                self_: false,
+                history: true,
+                timestamp: 1,
+                epoch: 2,
+                ..Default::default()
+            },
+            pb::Message {
+                channel: 1,
+                sender: 99,
+                sequence: 2,
+                nickname: "me-earlier".into(),
+                text: "mine".into(),
+                self_: true,
+                history: true,
+                timestamp: 2,
+                epoch: 2,
+                ..Default::default()
+            },
+        ]);
+        p.apply(&life, Some(&s));
+        assert_eq!(p.workspace.messages.len(), 2);
+        assert_eq!(p.workspace.messages[0].author_id, "1");
+        assert!(!p.workspace.messages[0].is_self);
+        assert_eq!(p.workspace.messages[1].author_id, "99");
+        assert!(p.workspace.messages[1].is_self);
     }
 }
