@@ -1,59 +1,54 @@
 # Resona / 共鸣
 
-面向游戏连麦的桌面语音应用与服务端。Rust GPUI 桌面调用进程内 Rust 客户端库；服务端使用 Go 转发语音。唯一产品网络协议为 Noise UDP，控制消息使用 Protobuf，音频使用 Opus。
+轻量、低占用的原生桌面游戏语音软件，配一个单文件即可跑起来的自托管服务端。
 
-支持服务器书签、系统密码存储、频道聊天、多人语音、单人收听音量、麦克风增益、按键/持续/阈值发言、回声消除、降噪和在线本地试听。所有者可认领服务器、管理频道及设置频道音质。当前仍为实验版本，客户端与服务端需配套升级。
+纯原生桌面实现，打开就能和朋友进频道开黑，尽量少占游戏的 CPU、内存和显卡。
 
-## 构建
+## 主要功能
 
-需要 Go 1.26（服务端与互通测试）、Rust 和原生 C/C++ 编译工具，以及 CMake、pkg-config、Meson、Ninja。macOS 需要 Xcode Command Line Tools；Windows 运行根目录 `build-windows.cmd`，详见 [Windows 构建](docs/windows-build.md)。
+- **原生轻量桌面**：Rust + GPUI 原生渲染，支持深浅主题切换、高分屏自适应缩放与紧凑界面。
+- **为开黑打磨的语音体验**：
+  - 支持按键发言（全局 PTT）、持续发言、音量阈值三种模式，支持麦克风增益与本地试听；
+  - 内置回声消除（AEC）、降噪（SpeexDSP / WebRTC / RNNoise）以及按成员独立的自动增益（AGC2）；
+  - 可单独调节每位队友的收听音量或单人静音，互不干扰。
+- **频道文字与常用协作**：支持频道聊天、近期历史分页回看、跨频道草稿隔离，以及轻量「戳一下」提醒。
+- **实时网络质量提示**：语音栏直接显示当前连接质量，悬停即可查看往返延迟（RTT）、波动和音频计数，方便排查卡顿。
+- **清晰的安全与隐私边界**：
+  - 传输全程基于 Noise UDP 加密，有密码服务器通过 PAKE 认证连接，不以明文传输密码；
+  - 服务器密码与账号登录凭据保存在系统钥匙串（macOS Keychain）或 Windows 凭据管理器中，不落明文配置；
+  - 客户端默认不向磁盘写运行日志，仅在你手动点击「导出诊断」时生成不含密码与聊天正文的排障文件。
+- **轻装自托管服务端**：单二进制 Go 服务端即可运行，自带频道/账号持久化与可选的网页管理后台（支持权限分配、频道管理、踢出/封禁与在线改密）。
 
-```sh
-make                 # 默认构建全部
-make build           # 桌面 + 服务端
-make build-core      # Rust 客户端库（不是独立进程）
-make build-desktop   # 进程内核心 + 桌面；macOS 生成 Resona.app
-make build-server    # 纯 Go 服务端（不需要 C 编译器）
-make deploy          # 生成 Linux 部署包，不上传、不重启服务器
-make dev
-make clean           # 删除 build/bin/、build/deploy/、desktop/dist/
-make clean-all       # 额外删除 desktop/target/，下次 Rust 构建会更慢
-make help
-```
+## 下载与使用
 
-Makefile 面向 macOS/Linux。macOS 桌面产物为 `desktop/dist/Resona.app`；Linux 桌面和原生处理库放在 `build/bin/`，服务端为 `build/bin/resona-server`。Windows 继续使用 `build-windows.cmd`，启动 `resona-desktop.exe` 并保留同目录的 `resona_webrtc_apm.dll`。没有 `resona-core` 子进程或 NDJSON IPC，不需要 Node.js 或 WebView。
+前往本仓库的 **Releases** 页面下载对应平台的安装包或便携包：
 
-`make core` 保留为 `make build-core` 的别名，库输出在 `client/target/release/`。根目录 `VERSION` 是基础版本来源，Go/Rust 构建元数据共同使用它；分支包可使用 `-dev` 后缀。桌面与客户端 Cargo 版本须与文件一致；服务端支持如 `GOOS=linux GOARCH=amd64 make build-server` 的交叉编译，桌面按本机平台构建。
+- **Windows（x64）**：提供安装版（支持设置内手动检查并应用更新）与免安装便携 ZIP。
+- **macOS（Apple Silicon / Intel）**：提供 PKG 安装包与便携 `.app` ZIP。
 
-直接执行 `./desktop/scripts/package-macos.sh` 会构建固定提交的官方 Opus 静态库、原生 3A 动态库与桌面。第一次构建需要下载依赖；以后复用 `build/native/` 与 Cargo 缓存。先退出旧应用，再清理/打包并打开新应用。
+> **关于系统拦截提示**：当前 `0.x` 预览版尚未接入 Windows Authenticode 签名与 Apple Developer ID 公证，首次安装或打开时系统可能会弹出未知开发者提示，按系统引导放行即可。
 
-macOS 本机构建自动使用唯一有效的代码签名证书；存在多个证书时须通过
-`RESONA_CODESIGN_IDENTITY` 指定证书 SHA-1。没有证书时仍生成 ad-hoc 开发包，
-重建后可能重复触发钥匙串授权；CI 只使用显式配置的签名身份。签名不等于 Apple
-公证。更换签名身份或证书续期后仍需重新验证授权。旧 ad-hoc 钥匙串条目可能需要
-在稳定签名包中重新保存，不自动清除或放宽权限。
+### 连接到服务器
 
-`make deploy` 从 `VERSION` 读取版本，在 `build/deploy/` 生成静态 Linux 服务端、Dockerfile、升级脚本及压缩包。通用源码在 [deploy/](deploy/README.md)，支持 amd64/arm64，默认 amd64；不依赖本机 Docker，不执行远端操作。
+1. 打开 Resona，点击左侧 `+` 添加服务器书签；
+2. 填写服务器地址、昵称，以及服主提供的连接密码（公开无密码服需使用带公钥的邀请信息）；
+3. 点击连接即可进入频道，可在「设置 → 身份」注册当前服务器的固定账号，或在「设置 → 声音 / 设备」调整麦克风与降噪方案。
 
-`clean` 不删除 `desktop/assets/` 中的图标、旧的 `build/deploy-*`、`build/` 下其他目录中的性能报告、用户配置或全局 Go/Cargo 下载缓存。不要把需要保留的数据放在 `build/bin/`、新的 `build/deploy/` 或 `desktop/dist/`。不要在同一次调用中混用 `clean` 和构建目标；按顺序分别执行。
+你的书签与偏好保存在系统用户配置目录的 `resona/` 下，升级或重装客户端不会覆盖这些数据。
 
-## 测试
+## 自己搭一台服务器
 
-```sh
-make test-native
-go test ./internal/... ./cmd/... ./tools/desktop-perf
-```
+服务端只需要单个二进制文件（或 Docker 容器），默认监听 UDP `9988` 端口，不依赖外部数据库或音频库。
 
-默认测试使用本机临时服务器，不访问用户公网服务。设备听测和 Windows 游戏负载验收独立进行。
+- 部署与运行指南：[服务端说明](docs/server.md) · [Linux 打包与部署](deploy/README.md)
 
-## 数据与边界
+## 开发者与更多文档
 
-- 书签与原生身份位于系统用户配置目录的 `resona/`。密码仅存 macOS Keychain 或 Windows Credential Manager。
-- 有密码服务器使用地址和连接密码，通过 PAKE 自动认证公钥；无密码服务器需要可信邀请中的 X25519 公钥。已填写的公钥始终严格校验。客户端与 RN07 服务端需配套升级。
-- 不支持的旧书签保留供删除或重新编辑，不能发起连接。
-- 音频采集、处理、编解码与混音由 Rust 客户端专用 worker 拥有，复用原生 Opus/SpeexDSP/WebRTC/RNNoise；服务端不做编解码。
-- 调试本地预览不联网；麦克风试听不向频道发送。服务器 JetStream 保存有限近期历史，客户端显示缓存最多 500 条 / 512 KiB。
-- `client/` 是唯一客户端核心；试听机器人复用 Rust 会话与 DSP。Go 只保留服务端、共享协议/传输、发布工具及独立编解码基准参考。
-- 暂未选择项目开源许可证，不将本仓库描述为已完成开源授权的 SDK。
+如果你想从源码构建、参与调试或了解协议与架构细节：
 
-[服务端运行](docs/server.md) · [文档索引](docs/README.md) · [桌面说明](desktop/README.md)
+- [本地构建与开发](docs/development.md)（macOS / Linux）· [Windows 构建](docs/windows-build.md)
+- [完整文档索引](docs/README.md) · [桌面端说明](desktop/README.md) · [贡献与发布流程](CONTRIBUTING.md)
+
+---
+
+*当前仍处于 `0.x` 实验阶段；仓库暂未选定开源许可证。*

@@ -1,21 +1,20 @@
-# Resona 文档
+# Resona 文档索引
 
-当前产品为内嵌 Rust 客户端核心的 GPUI 桌面和 Go 语音转发服务，唯一传输为 Noise UDP。
+Resona 由内嵌 Rust 客户端核心的 GPUI 桌面应用与纯 Go 语音转发服务端组成，唯一传输协议为 Noise UDP。
 
 | 文档 | 内容 |
 | --- | --- |
-| [路线图](roadmap.md) | 当前能力与后续优先级 |
-| [架构](architecture.md) | 进程边界、资源与语音路径 |
-| [产品](product.md) | 工作流与体验验收标准 |
-| [服务端](server.md) | 本地运行、容器与所有者认领 |
-| [客户端诊断](client-diagnostics.md) | 自动重连、日志位置与语音计数解释 |
-| [日志调研](diagnostic-logging-research.md) | 文件缓冲、flush 与内存诊断的取舍 |
-| [控制与语音协议](native-protocol.md) | Protobuf、语音包和身份 |
-| [Noise 传输](noise-protocol.md) | 握手、加密、可靠控制与换钥 |
-| [验收清单](native-acceptance.md) | 自动化与设备测试边界 |
-| [验证记录](verification.md) | 当前开发版验证结果 |
-| [Windows 构建](windows-build.md) | 工具链及打包 |
-| [设计决策](adr/README.md) | 当前维护的决策 |
-| [性能工具](../tools/desktop-perf/README.md) | 进程采集与 CSV 分析 |
-
-文档只保留当前架构和仍适用的决策。用户已授权清理过时协议说明及历史对比。实现、自动化通过、设备体验与正式发布分别记录；不以本地短测推断公网或游戏性能。
+| [本地构建与开发](development.md) | 工具链、Makefile 常用命令、macOS 签名与本地测试 |
+| [Windows 构建](windows-build.md) | Windows 工具链与原生打包说明 |
+| [服务端说明](server.md) | 本地运行、容器部署、账号管理、权限与所有者认领 |
+| [架构说明](architecture.md) | 进程边界、资源同步、语音链路与安全模型 |
+| [产品与验收约定](product.md) | 交互流程与体验验收标准 |
+| [推进路线图](roadmap.md) | 当前能力与后续优先级 |
+| [客户端诊断](client-diagnostics.md) | 自动重连、诊断导出与语音/网络计数说明 |
+| [控制与语音协议](native-protocol.md) | Protobuf 控制帧、语音包头与身份机制 |
+| [Noise 传输](noise-protocol.md) | 握手、加密、可靠控制流与后台换钥 |
+| [设计决策（ADR）](adr/README.md) | 当前生效的架构决策记录 |
+| [验证记录](verification.md) | 各阶段自动化与实机验收记录 |
+| [验收清单](native-acceptance.md) | 自动化测试与真实设备测试边界 |
+| [日志调研](diagnostic-logging-research.md) | 内存诊断环与文件缓冲取舍 |
+| [性能对比工具](../tools/desktop-perf/README.md) | Windows 进程资源与 GPU 采样分析 |
