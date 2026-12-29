@@ -26,7 +26,9 @@
 - **Windows（x64）**：提供安装版（支持设置内手动检查并应用更新）与免安装便携 ZIP。
 - **macOS（Apple Silicon / Intel）**：提供 PKG 安装包与便携 `.app` ZIP。
 
-> **关于系统拦截提示**：当前 `0.x` 预览版尚未接入 Windows Authenticode 签名与 Apple Developer ID 公证，首次安装或打开时系统可能会弹出未知开发者提示，按系统引导放行即可。
+> **关于系统拦截提示与代码签名**：Windows 官方发布构建采用 [SignPath Foundation](https://signpath.org/) 开源代码签名政策（详见 [Code Signing Policy](docs/code-signing-policy.md)）。当前早期 `0.x` 预览版在完成 Windows Authenticode 签名与 Apple Developer ID 公证接入前，首次安装或打开时系统可能会弹出未知开发者提示，按系统引导放行即可。
+>
+> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
 
 ### 连接到服务器
 
