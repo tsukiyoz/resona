@@ -2,6 +2,7 @@
 !Dockerfile
 !.dockerignore
 !resona-server
+!LICENSE
 !noise-license.txt
 !pake-licenses.txt
 !nats-license.txt

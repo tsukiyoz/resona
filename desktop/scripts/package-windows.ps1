@@ -70,6 +70,7 @@ New-Item "$OutputDirectory\.resona-package" -ItemType File | Out-Null
 Copy-Item "$DesktopDirectory\target\x86_64-pc-windows-msvc\release\resona-desktop.exe" "$OutputDirectory\resona-desktop.exe"
 $Metadata = @{schema=1; product="resona"; platform="windows/amd64"; version=$Version; distribution="portable"} | ConvertTo-Json -Compress
 [IO.File]::WriteAllText("$OutputDirectory\resona-package.json", $Metadata, [Text.UTF8Encoding]::new($false))
-Copy-Item "$DesktopDirectory\..\docs\noise-license.txt" "$OutputDirectory\noise-license.txt"
-Copy-Item "$DesktopDirectory\..\docs\pake-licenses.txt" "$OutputDirectory\pake-licenses.txt"
+Copy-Item "$DesktopDirectory\..\LICENSE" "$OutputDirectory\LICENSE"
+Copy-Item "$DesktopDirectory\..\docs\licenses\noise-license.txt" "$OutputDirectory\noise-license.txt"
+Copy-Item "$DesktopDirectory\..\docs\licenses\pake-licenses.txt" "$OutputDirectory\pake-licenses.txt"
 Write-Output $OutputDirectory

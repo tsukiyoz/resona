@@ -168,7 +168,7 @@ macOS Keychain / Windows Credential Manager 的独立账号项中，按书签、
 
 重置偏好仅重建设置草稿，保留侧栏布局与配置保护标记；继续使用同一 Apply/Cancel 和串行保存流程，不删除文件或凭据，不改当前静音状态。
 
-2026-09-18 默认值覆盖：新配置采用发送 SpeexDSP AEC/ANS 与接收 WebRTC AGC2，已有处理链不覆盖。主动连接后的首次语音初始化按 AutoUnmuteOnConnect 偏好（默认开启）决定采集；切频道不覆盖当前静音，自动重连仍静音。该偏好随配置传递，只在首次初始化使用，不进入逐帧处理。下段早期默认开启项描述由本条取代，具体审查见 audio-processing-review.md。
+2026-09-18 默认值覆盖：新配置采用发送 SpeexDSP AEC/ANS 与接收 WebRTC AGC2，已有处理链不覆盖。主动连接后的首次语音初始化按 AutoUnmuteOnConnect 偏好（默认开启）决定采集；切频道不覆盖当前静音，自动重连仍静音。该偏好随配置传递，只在首次初始化使用，不进入逐帧处理。下段早期默认开启项描述由本条取代，具体审查见 [audio-processing-review.md](research/audio-processing-review.md)。
 
 音频配置按固定顺序定义发送 `preprocess`（AEC、ANS）和每成员接收 `postprocess`（AGC），独立选择关闭、SpeexDSP、WebRTC，ANS 另有 RNNoise。新配置默认 SpeexDSP AEC/ANS 和 WebRTC AGC2，已保存配置不覆盖。Core 按实际 ABI 提供菜单及说明，不能用静默回退掩盖缺失后端。单个音频 owner 线程在帧边界验证和替换候选链，失败保留旧链，旧对象在该线程销毁；WebRTC 的 20ms 帧在动态库内部拆成两个 10ms 帧。接收 AGC 位于 Opus 解码后、个人/全局增益和混音前，按成员实例隔离，最多 64 项、空闲 30 秒回收。提示音和本地试听绕过接收链；未选择的后端不常驻创建。操作序号、代次和范围检查用于 GUI 确认及迟到隔离，没有逐帧 UI 消息或每用户线程。
 

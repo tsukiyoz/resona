@@ -28,8 +28,10 @@
 !internal/server/swaggerui/*
 !deploy/
 !deploy/server-entrypoint.sh
+!LICENSE
 !docs/
-!docs/noise-license.txt
-!docs/nats-license.txt
-!docs/pake-licenses.txt
+!docs/licenses/
+!docs/licenses/noise-license.txt
+!docs/licenses/nats-license.txt
+!docs/licenses/pake-licenses.txt
 **/*_test.go

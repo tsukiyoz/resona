@@ -42,6 +42,22 @@ jobs:
         with:
           msystem: MINGW64
           install: mingw-w64-x86_64-pkgconf
+      - name: Cache pinned Opus build
+        uses: actions/cache@v5
+        with:
+          path: |
+            build/native/opus-source
+            build/native/opus-build
+            build/native/opus-install
+          key: rust-client-opus-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/opus/**') }}
+      - name: Cache Rust client dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-client-v1-${{ runner.os }}-${{ runner.arch }}
+          workspaces: |
+            client
+            tools/listening-bot
+          cache-bin: false
       - name: Build official Opus for the Rust client
         env:
           RESONA_MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}

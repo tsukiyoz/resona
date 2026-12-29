@@ -49,6 +49,8 @@
 - [本地构建与开发](docs/development.md)（macOS / Linux）· [Windows 构建](docs/windows-build.md)
 - [完整文档索引](docs/README.md) · [桌面端说明](desktop/README.md) · [贡献与发布流程](CONTRIBUTING.md)
 
----
+## 许可证与安全政策
 
-*当前仍处于 `0.x` 实验阶段；仓库暂未选定开源许可证。*
+- **开源协议**：本项目采用 [Apache License 2.0](LICENSE) 开源发布。
+- **代码签名与隐私政策**：见 [Code Signing Policy & Privacy Policy](docs/code-signing-policy.md)。
+- *当前仍处于 `0.x` 预览阶段，协议与配置格式在 `1.0` 前仍可能随版本协同调整。*
