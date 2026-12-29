@@ -414,8 +414,13 @@ impl Worker {
                 self.state.applied_operation = apply.operation;
                 self.state.config = apply.config;
                 self.state.error.clear();
-                self.publish();
-                let _ = apply.reply.send(Ok(self.state.clone()));
+                if let Err(error) = self.update_route() {
+                    self.fail(error.clone());
+                    let _ = apply.reply.send(Err(error));
+                } else {
+                    self.publish();
+                    let _ = apply.reply.send(Ok(self.state.clone()));
+                }
             }
             Err(error) => {
                 if retired {
@@ -1590,6 +1595,44 @@ mod tests {
         assert!(job.await.unwrap().is_err());
         assert_eq!(closed.load(Ordering::Relaxed), 1);
         assert_eq!(engine.handle.state.borrow().applied_operation, 0);
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configure_enables_gate_before_replying() {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let b = closed.clone();
+        let engine = Engine::start_with(
+            factory(),
+            Box::new(move |_, _| Ok(Box::new(Fake(b.clone())))),
+        )
+        .unwrap();
+        engine
+            .handle
+            .route(
+                Route {
+                    generation: 1,
+                    epoch: 1,
+                    channel: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        for iteration in 0..32u8 {
+            let config = Config {
+                enabled: true,
+                muted: false,
+                deafened: iteration % 2 == 1,
+                activation_mode: "ptt".into(),
+                ..Default::default()
+            };
+            engine.handle.configure(config, false).await.unwrap();
+            assert!(
+                engine.handle.shared.gate.lock().unwrap().enabled,
+                "gate remained disabled right after configure returned on iteration {iteration}"
+            );
+        }
         engine.close().await.unwrap();
     }
 }
