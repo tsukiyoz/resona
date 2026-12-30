@@ -16,7 +16,7 @@ Resona 由内嵌 Rust 客户端核心的 GPUI 桌面应用与纯 Go 语音转发
 | [客户端诊断](client-diagnostics.md) | 自动重连、诊断导出与语音/网络计数说明 |
 | [控制与语音协议](native-protocol.md) | Protobuf 控制帧、语音包头与身份机制 |
 | [Noise 传输](noise-protocol.md) | 握手、加密、可靠控制流与后台换钥 |
-| [代码签名与隐私政策](code-signing-policy.md) | SignPath 签名范围、构建溯源与零遥测隐私说明 |
+| [隐私与分发政策](code-signing-policy.md) | 零遥测隐私说明、构建溯源与分发签名政策 |
 
 ## 决策、验收与归档
 
